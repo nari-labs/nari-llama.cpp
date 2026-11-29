@@ -69,6 +69,7 @@
 #include "ggml-sycl/fused-gemm.hpp"
 #include "ggml-sycl/gemm.hpp"
 #include "ggml-sycl/getrows.hpp"
+#include "ggml-sycl/trellis.hpp"
 #include "ggml-sycl/mem.hpp"
 #include "ggml-sycl/norm.hpp"
 #include "ggml-sycl/presets.hpp"
@@ -6086,6 +6087,9 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
     }
 
     switch (dst->op) {
+        case GGML_OP_TRELLIS:
+            ggml_sycl_trellis(ctx, dst);
+            break;
         case GGML_OP_ARGMAX:
             ggml_sycl_argmax(ctx, dst);
             break;
@@ -6966,6 +6970,38 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
         switch (node_op) {
             default:
                 break;
+            case GGML_OP_TRELLIS:
+                //NeonRank3 (docs/NEON_XMX_REVIEW_2026-11-27.md section 2 rank #3):
+                //this used to return false for EVERY trellis node, which disabled
+                //SYCL command graphs for the whole model (a NariQ decode step has
+                //~224 trellis ops x 3-5 kernels ~= 1000 Level-Zero submissions per
+                //token). That was correct while the device pipeline still had
+                //per-stage host waits; c81191ca4 removed them, so the device path
+                //is now in-order submission only and IS capturable.
+                //Only the CPU-reference fallback still does memcpy().wait() per
+                //row, so the guard is now keyed to that shape alone - via the one
+                //predicate the dispatcher also uses.
+                if (!ggml_sycl_trellis_is_device_path(node)) {
+                    GGML_LOG_DEBUG("%s: disabling SYCL graphs due to host wait in %s\n", __func__,
+                                   ggml_op_name(node_op));
+                    return false;
+                }
+                // Gate finding (MEDIUM, 2026-11-27): the admitted device path
+                // allocates from ctx.pool() (x_arg/gathered_out in
+                // ggml_sycl_trellis, x_h/x_norm in trellis_product_xmx_sycl), and
+                // a synchronous malloc is not capturable. This is reachable: line
+                // 649 forces async_mem_op on when graphs are enabled, but line 653
+                // clears it again for any device lacking
+                // ext_oneapi_async_memory_alloc while graphs stay enabled. Apply
+                // the same condition the MUL_MAT case above already applies.
+                if (!g_ggml_sycl_use_async_mem_op) {
+                    GGML_LOG_DEBUG(
+                        "%s: disabling SYCL graphs due to unsupported node type when using a compiler "
+                        "without the oneAPI async memory allocation extension %s\n",
+                        __func__, ggml_op_name(node_op));
+                    return false;
+                }
+                break;
             case GGML_OP_MUL_MAT_ID:
                 // The ggml_sycl_mul_mat_id() fallback path does a blocking host wait on the sycl
                 // queue after submitting a memcpy operation, but wait() can't be called on a queue
@@ -7280,6 +7316,30 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         (ggml_backend_sycl_device_context *)dev->context;
     int device = sycl_ctx->device;
     switch (op->op) {
+        case GGML_OP_TRELLIS:
+            //SelfReview C1: mirror CUDA ggml_cuda_trellis_supported (trellis.cu:117-142).
+            //Reject malformed descriptors the device kernels cannot handle:
+            //null slots, F32 weights, non-F32/non-contiguous x, invalid desc.
+            {
+                if (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) return false;
+                const ggml_tensor * w = op->src[0];
+                const ggml_tensor * x = op->src[1];
+                const ggml_tensor * s16 = op->src[2];
+                const ggml_tensor * pre = op->src[3];
+                const ggml_tensor * post = op->src[4];
+                if (w == nullptr || x == nullptr || s16 == nullptr || pre == nullptr || post == nullptr) return false;
+                if (!ggml_is_trellis_type(w->type)) return false;
+                if (x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float)) return false;
+                if (s16->type != GGML_TYPE_F16 || pre->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32) return false;
+                const ggml_tensor * pin = op->src[5];
+                const ggml_tensor * pout = op->src[6];
+                if ((pin != nullptr && pin->type != GGML_TYPE_I32) ||
+                    (pout != nullptr && pout->type != GGML_TYPE_I32)) return false;
+                const int32_t * d = (const int32_t *) op->op_params;
+                if (d[6] < 0 || d[6] > GGML_TRELLIS_MAX_PARTS ||
+                    !ggml_trellis_desc_supported(w->ne[0], w->ne[1], d, 7 + d[6])) return false;
+                return true;
+            }
         case GGML_OP_CONV_TRANSPOSE_1D:
             {
                 ggml_type src0_type = op->src[0]->type;
