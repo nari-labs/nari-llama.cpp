@@ -48,4 +48,6 @@ For native Windows and Docker, use the [previous Qwen3.8 release](https://github
 <!-- /linux-only -->
 Apple Silicon users can [build the Qwen3.8 Metal backend](https://github.com/nari-labs/nari-llama.cpp/blob/b12974-nariv1/nariq/README-metal.md).
 
+The Linux binaries were built from [186b163](https://github.com/nari-labs/nari-llama.cpp/commit/186b163593dbcb022256ca3fe447632e59d70e60). The bundled launcher also fixes a false CPU warning on multi-GPU systems.
+
 [Source and licenses](https://github.com/nari-labs/nari-llama.cpp/tree/b12974-nariv1#license)

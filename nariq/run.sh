@@ -75,7 +75,10 @@ for tool in curl tar sha256sum; do
 done
 
 if command -v nvidia-smi > /dev/null && gpu="$(nvidia-smi --query-gpu=name,driver_version,memory.total \
-        --format=csv,noheader 2> /dev/null | head -n 1)" && [ -n "$gpu" ]; then
+        --format=csv,noheader 2> /dev/null)" && [ -n "$gpu" ]; then
+    # Let nvidia-smi finish writing every row before selecting the first one.
+    # With pipefail, piping through head can turn a successful query into SIGPIPE.
+    gpu="${gpu%%$'\n'*}"
     driver="${gpu#*, }"; driver="${driver%%.*}"
     echo "GPU: $gpu"
     if [ "$driver" -lt 570 ]; then

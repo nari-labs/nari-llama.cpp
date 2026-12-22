@@ -313,6 +313,20 @@ class ReleaseTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server, seen
 
+    def test_multi_gpu_detection_reads_all_device_rows(self):
+        web = self.root / "web"
+        launcher, _ = self.fixture_launcher(web, ["Qwen3.8-27B-NariQ-3.0bpw.gguf"])
+        server, _ = self.serve(web)
+        url = f"http://127.0.0.1:{server.server_port}"
+        self.env.update(TRELLIS_RELEASE_URL=url, TRELLIS_MODEL_URL=url)
+        # Force another write after the first line so early pipe closure is observable.
+        (self.root / "mock/nvidia-smi").write_text(
+            "#!/bin/sh\necho 'GPU A, 580.65.06, 16384 MiB'\nsleep 0.1\necho 'GPU B, 580.65.06, 16384 MiB'\n")
+        result = command("bash", str(launcher), "--no-vision", "--download-only", env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("GPU: GPU A, 580.65.06, 16384 MiB", result.stdout)
+        self.assertNotIn("no NVIDIA GPU", result.stderr)
+
     def test_launcher_validates_cached_files_and_upgrades_old_markers(self):
         web = self.root / "web"
         name = "Qwen3.8-27B-NariQ-3.0bpw.gguf"
