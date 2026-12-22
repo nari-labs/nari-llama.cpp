@@ -1,0 +1,391 @@
+--- a/trellis.cu
++++ b/trellis.cu
+@@ -1,9 +1,11 @@
++#include <dlfcn.h>
+ // trellis-coded linear (GGML_OP_TRELLIS, see ggml_trellis_mul_mat) on CUDA through libtrellis.
+ // Steps: optional input gather, input transform (fused into the GEMV for 128-point blocks), tq_gemv for up to 64 columns or tq_gemm above, the output side and post, the optional output gather.
+ #include "trellis.cuh"
+ 
+ #ifdef GGML_CUDA_TRELLIS
+ #include "libtrellis.h"
++#include "libtrellis/src/common.cuh"
+ #include "unary.cuh"
+ 
+ #include <cmath>
+@@ -145,9 +147,15 @@
+ }
+ 
+ // after the product y (N x T): the output side unless it fused, with post; then (gather) the output gather into dst
++#include "p1-post.cuh"
++
+ static void trellis_out(const trellis_op & o, float * y, float * dst, cudaStream_t stream, bool gather = true) {
+     const float * b = (const float *) o.post->data;
+-    if (o.rows_kind == 1 && !o.out_fused()) {
++    if (o.T > 1 && o.T <= 8 && o.rows_kind == 1 && p1_supported(o.rows_block)) {
++        P1Sides group{};
++        group.add(y, o.N, b, o.rows_block);
++        p1_apply(group, o.rows_block, o.T, stream);
++    } else if (o.rows_kind == 1 && !o.out_fused()) {
+         TRELLIS_CHECK(tq_rht(y, o.N, y, o.N, (int) o.T, o.N, o.rows_block, nullptr, b, stream));
+     } else if (o.rows_kind == 2) {
+         const int * parts = o.nparts > 0 ? o.parts : nullptr;
+@@ -170,7 +178,7 @@
+     const float * a = (const float *) o.pre->data;
+ 
+     // one column with a blockwise input side: the gather, pre and the side in the GEMV's activation launch
+-    if (T == 1 && o.cols_kind == 1 && o.cols_block >= 256 && o.cols_block <= 4096) {
++    if (T >= 1 && T <= 8 && o.cols_kind == 1 && o.cols_block >= 256 && o.cols_block <= 4096) {
+         trellis_product_rht(ctx, o, (float *) dst->data);
+         return;
+     }
+@@ -243,25 +251,30 @@
+ 
+ // one column whose input side is a blockwise Hadamard of 256-4096 entries (with its input gather, if any): tq_gemv_rht,
+ // then the output side and gather as trellis_product
++
++extern "C" int p1_gemv_rows(int, int64_t, const tq_matrix*, const float*, const int32_t*, int, const float*, void*,
++                            tq_dtype, const float*, int, void*, size_t, void*);
+ static void trellis_product_rht(ggml_backend_cuda_context & ctx, const trellis_op & o, float * dst) {
+     cudaStream_t stream = ctx.stream();
+     const tq_matrix m = o.matrix();
+     float * y = dst;
+     ggml_cuda_pool_alloc<float> ybuf(ctx.pool());
+     if (o.pout != nullptr) {
+-        ybuf.alloc((size_t) o.N);
++        ybuf.alloc((size_t) o.N * o.T);
+         y = ybuf.ptr;
+     }
+     const int flags = o.out_fused() ? TQ_HAD128_OUT : 0;
+-    const size_t wsb = tq_gemv_workspace_bytes(o.K, o.N, 1);
++    const size_t wsb = tq_gemv_workspace_bytes(o.K, o.N, o.T);
+     ggml_cuda_pool_alloc<char> wbuf(ctx.pool(), wsb + 256);
+     char * ws = trellis_align256(wbuf.ptr);
+-    TRELLIS_CHECK(tq_gemv_rht(&m, (const float *) o.x->data, o.pin != nullptr ? (const int32_t *) o.pin->data : nullptr,
++    TRELLIS_CHECK(p1_gemv_rows(o.T, o.x->nb[1] / sizeof(float), &m, (const float *) o.x->data, o.pin != nullptr ? (const int32_t *) o.pin->data : nullptr,
+                               o.cols_block, (const float *) o.pre->data, y, TQ_F32, o.gemv_post(), flags, ws, wsb,
+                               stream));
+     trellis_out(o, y, dst, stream);
+ }
+ 
++#include "p1-hc.cuh"
++
+ static const int64_t TRELLIS_GROUP_OUTPUTS = 2097152;  // tq_gemv_group's outputs in all
+ 
+ // a member's blockwise output side at one column, run by tq_rht_rows with the others of its block size
+@@ -281,16 +294,26 @@
+     return o.pin == nullptr && (o.cols_kind == 0 || o.in_fused()) && o.T <= 64;
+ }
+ 
++
++static bool p1_groupable(const ggml_tensor * t) {
++    if (t->op != GGML_OP_TRELLIS || !(t->flags & GGML_TENSOR_FLAG_COMPUTE) || !ggml_cuda_trellis_supported(t)) {
++        return false;
++    }
++    const trellis_op o(t);
++    return o.pin == nullptr && o.T >= 1 && o.T <= 8 && o.cols_kind == 1 && o.K == 2048 && o.cols_block == 2048;
++}
++
+ int ggml_cuda_trellis_group_size(const ggml_cgraph * cgraph, int i) {
+     const ggml_tensor * a = cgraph->nodes[i];
+-    if (!trellis_groupable(a)) {
++    const auto eligible = p1_groupable(a) ? p1_groupable : trellis_groupable;
++    if (!eligible(a)) {
+         return 1;
+     }
+     int n = 1;
+     int64_t outputs = a->src[0]->ne[1];
+     while (n < TRELLIS_GROUP_MAX && i + n < cgraph->n_nodes) {
+         const ggml_tensor * b = cgraph->nodes[i + n];
+-        if (!trellis_groupable(b) || b->src[1] != a->src[1] || b->src[0]->ne[0] != a->src[0]->ne[0] ||
++        if (!eligible(b) || b->src[1] != a->src[1] || b->src[0]->ne[0] != a->src[0]->ne[0] ||
+             outputs + b->src[0]->ne[1] > TRELLIS_GROUP_OUTPUTS) {
+             break;
+         }
+@@ -331,6 +354,7 @@
+         pre[i] = (const float *) o.pre->data;
+         post[i] = o.gemv_post();
+         flags[i] = (o.in_fused() ? TQ_HAD128_IN : 0) | (o.out_fused() ? TQ_HAD128_OUT : 0);
++        if (p1_groupable(nodes[i])) flags[i] |= 0x8000;
+         strides[i] = o.N;
+         if (o.pout != nullptr) {
+             GGML_ASSERT(sides);
+@@ -356,7 +380,7 @@
+     int nseg = 0, nmax = 0;
+     for (int i = 0; i < n; ++i) {
+         const trellis_op o(nodes[i]);
+-        if (T == 1 && o.rows_kind == 1 && !o.out_fused() && o.rows_block >= 256 && o.rows_block <= 4096) {
++        if ((T == 1 || (T <= 8 && p1_supported(o.rows_block))) && o.rows_kind == 1 && !o.out_fused() && o.rows_block >= 256 && o.rows_block <= 4096) {
+             rows[nrows++] = {(float *) outs[i], o.N, (const float *) o.post->data, o.rows_block};
+         } else {
+             trellis_out(o, (float *) outs[i], (float *) nodes[i]->data, stream, false);
+@@ -384,7 +408,13 @@
+                 ++m;
+             }
+         }
+-        TRELLIS_CHECK(tq_rht_rows(m, y, len, post, block, stream));
++        if (T > 1) {
++            P1Sides group{};
++            for (int j = 0; j < m; ++j) group.add(y[j], len[j], post[j], block);
++            p1_apply(group, block, T, stream);
++        } else {
++            TRELLIS_CHECK(tq_rht_rows(m, y, len, post, block, stream));
++        }
+     }
+     if (nseg > 0) {
+         const int threads = 256;
+@@ -398,6 +428,9 @@
+     trellis_group(ctx, nodes, n, true);
+ }
+ 
++extern "C" int p1_shared_swiglu(const tq_matrix*, const float*, const float*, const float*,
++                                const float*, const float*, float, int, float*, const float*, int, char*, cudaStream_t);
++
+ // ---- the MLP chain: up and gate (an input group), swiglu(gate, up), down ------------------------------------------
+ // When up's and gate's output sides and down's input side are all rht<b> of one b, the two output rotations, the
+ // swiglu and down's input rotation run as one kernel over each block of b: x_d = H_b(pre_d * silu(g) * u) / sqrt(b)
+@@ -546,9 +579,24 @@
+     cudaStream_t stream = ctx.stream();
+     const int blk = og.rows_block, n = og.N;
+     const int64_t T = og.T;
+-    ggml_cuda_pool_alloc<float> xd(ctx.pool(), (size_t) n * T);
+     trellis_group(ctx, nodes, 2, false);  // the raw products into gate's and up's dst
+     const float c = (float) std::pow((double) blk, -0.5);
++    if (blk == 512 && n == 512 && T >= 1 && T <= 8) {
++        const tq_matrix m = od.matrix();
++        ggml_cuda_pool_alloc<float> ybuf(ctx.pool());
++        float *dst = static_cast<float*>(down->data);
++        float *y = od.pout ? ybuf.alloc(od.N * T) : dst;
++        const size_t wsb = tq_gemv_workspace_bytes(n, od.N, T);
++        ggml_cuda_pool_alloc<char> wbuf(ctx.pool(), wsb + 256);
++        TRELLIS_CHECK(p1_shared_swiglu(
++            &m, static_cast<const float*>(glu->src[0]->data), static_cast<const float*>(glu->src[1]->data),
++            static_cast<const float*>(og.post->data), static_cast<const float*>(ou.post->data),
++            static_cast<const float*>(od.pre->data), c, T, y, od.gemv_post(), od.out_fused() ? TQ_HAD128_OUT : 0,
++            trellis_align256(wbuf.ptr), stream));
++        trellis_out(od, y, dst, stream);
++        return;
++    }
++    ggml_cuda_pool_alloc<float> xd(ctx.pool(), (size_t) n * T);
+     constexpr int E = 4;  // 256-4096 entries: 2-32 warps
+     trellis_swiglu_rht<E><<<dim3(n / blk, (unsigned) T), blk / E, 2 * blk * sizeof(float), stream>>>(
+         (const float *) glu->src[0]->data, (const float *) glu->src[1]->data, xd.ptr, n, blk, c,
+@@ -769,7 +817,10 @@
+     const ggml_tensor * pout = op->src[7];
+     const ggml_tensor * eb   = op->src[8];
+     const int64_t K = pre->ne[0], N = post->ne[0];
+-    if (ids->ne[1] != 1 || ids->ne[0] < 1 || ids->ne[0] > 64 || pin != nullptr || pout != nullptr) {
++    const bool batch = ids->ne[0] == 8 && ids->ne[1] >= 2 && ids->ne[1] <= 8 &&
++                       ids->nb[1] % sizeof(int32_t) == 0 && op->src[1]->ne[2] == ids->ne[1] &&
++                       ((K == 2048 && N == 512) || (K == 512 && N == 2048));
++    if ((!batch && ids->ne[1] != 1) || ids->ne[0] < 1 || ids->ne[0] > 64 || pin != nullptr || pout != nullptr) {
+         return true;
+     }
+     const size_t pre_es  = ggml_element_size(pre);
+@@ -795,6 +846,9 @@
+     return tq_gemv_moe_workspace_bytes((int) K, (int) N, (int) ids->ne[0]) == 0;
+ }
+ 
++#define P1_GGML_MOE
++#include "p1-pair.cuh"
++#undef P1_GGML_MOE
+ static void trellis_id_fast(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool apply_out_rht) {
+     const ggml_tensor * w    = dst->src[0];
+     const ggml_tensor * x    = dst->src[1];
+@@ -837,104 +891,44 @@
+     }
+ }
+ 
+-void ggml_cuda_op_trellis_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+-    const ggml_tensor * x    = dst->src[1];
+-    const ggml_tensor * ids  = dst->src[2];
+-    const ggml_tensor * pre  = dst->src[4];
+-    const ggml_tensor * post = dst->src[5];
+-    const ggml_tensor * eb   = dst->src[8];
+-    const int64_t K = pre->ne[0], N = post->ne[0], E = pre->ne[1];
+-    const int64_t ne11 = x->ne[1];
+-    const int64_t n_used = ids->ne[0], T = ids->ne[1], M = n_used * T;
+-    cudaStream_t stream = ctx.stream();
+-
+-    // Zero-sync CUDA-Graph-capturable decode fast path (T == 1): all n_used experts in parallel on GPU
+-    if (!ggml_cuda_trellis_id_needs_sync(dst)) {
+-        trellis_id_fast(ctx, dst, true);
++// Retain the optimized prefill implementation in the linked runtime.
++#define P1_GGML_PREFILL
++#include "p1-prefill.cuh"
++
++#undef P1_GGML_PREFILL
++static void p1_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool out_rht) {
++    const auto * ids = dst->src[2];
++    if (ids->ne[1] == 1) {
++        trellis_id_fast(ctx, dst, out_rht);
+         return;
+     }
+-
+-    std::vector<char> ids_host(ggml_nbytes(ids));
+-    CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
+-    std::vector<int32_t> eb_host;
+-    if (eb != nullptr) {
+-        eb_host.resize((size_t) (2 * E));
+-        CUDA_CHECK(cudaMemcpyAsync(eb_host.data(), eb->data, (size_t) (2 * E) * sizeof(int32_t),
+-                                   cudaMemcpyDeviceToHost, stream));
+-    }
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-    const int32_t * eb_ptr = eb != nullptr ? eb_host.data() : nullptr;
+-
+-    auto id_of = [&](int64_t t, int64_t u) -> int32_t {
+-        const int32_t e = *(const int32_t *) (ids_host.data() + t * ids->nb[1] + u * ids->nb[0]);
+-        GGML_ASSERT(e >= 0 && e < E);
+-        return e;
+-    };
+-
+-    // Decode fallback path (T == 1)
+-    if (T == 1) {
+-        for (int64_t u = 0; u < n_used; ++u) {
+-            const int32_t e = id_of(0, u);
+-            const float * x_u = (const float *) ((const char *) x->data + (u % ne11) * x->nb[1]);
+-            float * y_u = (float *) dst->data + u * N;
+-            trellis_id_run_expert(ctx, dst, e, x_u, (int64_t) x->nb[1], y_u, 1, eb_ptr);
+-        }
+-        return;
++    for (int t = 0; t < ids->ne[1]; ++t) {
++        ggml_tensor x = *dst->src[1], row_ids = *ids, y = *dst;
++        x.data = static_cast<char*>(x.data) + t * x.nb[2];
++        row_ids.data = static_cast<char*>(row_ids.data) + t * row_ids.nb[1];
++        y.data = static_cast<char*>(y.data) + t * y.nb[2];
++        x.ne[2] = row_ids.ne[1] = y.ne[2] = 1;
++        y.src[1] = &x;
++        y.src[2] = &row_ids;
++        trellis_id_fast(ctx, &y, out_rht);
+     }
++}
+ 
+-    // Batched path (T > 1): bucket (t, u) pairs by expert in O(E + M), gather x, run active experts, scatter y
+-    std::vector<int32_t> counts((size_t) E, 0);
+-    for (int64_t t = 0; t < T; ++t) {
+-        for (int64_t u = 0; u < n_used; ++u) {
+-            counts[(size_t) id_of(t, u)]++;
+-        }
+-    }
+-    std::vector<int32_t> offsets((size_t) E + 1, 0);
+-    for (int64_t e = 0; e < E; ++e) {
+-        offsets[(size_t) e + 1] = offsets[(size_t) e] + counts[(size_t) e];
+-    }
+-    std::vector<int32_t> cursor(offsets.begin(), offsets.end());
+-    std::vector<int32_t> maps_host((size_t) (2 * M));
+-    int32_t * to_sorted   = maps_host.data();
+-    int32_t * from_sorted = maps_host.data() + M;
+-    for (int64_t t = 0; t < T; ++t) {
+-        for (int64_t u = 0; u < n_used; ++u) {
+-            const int32_t e = id_of(t, u);
+-            const int32_t pos = cursor[(size_t) e]++;
+-            to_sorted[pos] = (int32_t) (t * ne11 + (u % ne11));
+-            from_sorted[t * n_used + u] = pos;
+-        }
++void ggml_cuda_op_trellis_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    // Native single-row kernel per token when the paired chain cannot be fused.
++    if (!ggml_cuda_trellis_id_needs_sync(dst)) {
++        p1_rows(ctx, dst, true);
++        return;
+     }
+ 
+-    ggml_cuda_pool_alloc<int32_t> maps_dev(ctx.pool(), (size_t) (2 * M));
+-    ggml_cuda_pool_alloc<float>   x_sorted(ctx.pool(), (size_t) (K * M));
+-    ggml_cuda_pool_alloc<float>   y_sorted(ctx.pool(), (size_t) (N * M));
+-
+-    CUDA_CHECK(cudaMemcpyAsync(maps_dev.ptr, maps_host.data(), (size_t) (2 * M) * sizeof(int32_t),
+-                               cudaMemcpyHostToDevice, stream));
+-    CUDA_CHECK(cudaStreamSynchronize(stream));
+-
+-    const int threads = 256;
+-    const int bx = std::min<int>((int) ((K + threads - 1) / threads), 64);
+-    trellis_id_gather_x<<<dim3(bx, (unsigned) M), threads, 0, stream>>>(
+-        (const float *) x->data, (int64_t) (x->nb[1] / sizeof(float)), (int64_t) (x->nb[2] / sizeof(float)), ne11,
+-        maps_dev.ptr, x_sorted.ptr, (int) K, (int) M);
+-    CUDA_CHECK(cudaGetLastError());
+-
+-    for (int64_t e = 0; e < E; ++e) {
+-        const int32_t cnt = counts[(size_t) e];
+-        if (cnt == 0) {
+-            continue;
+-        }
+-        const int64_t off = offsets[(size_t) e];
+-        trellis_id_run_expert(ctx, dst, (int32_t) e, x_sorted.ptr + off * K, K * (int64_t) sizeof(float),
+-                              y_sorted.ptr + off * N, cnt, eb_ptr);
++    if (ggml_cuda_info().devices[ctx.device].nsm > 128 && p1_prompt_supported(dst)) {
++        p1_run_prefill(ctx, dst);
++        return;
+     }
+-
+-    const int by = std::min<int>((int) ((N + threads - 1) / threads), 64);
+-    trellis_id_gather_y<<<dim3(by, (unsigned) M), threads, 0, stream>>>(
+-        y_sorted.ptr, maps_dev.ptr + M, (float *) dst->data, (int) N, (int) M);
+-    CUDA_CHECK(cudaGetLastError());
++    static const auto original = reinterpret_cast<decltype(&ggml_cuda_op_trellis_id)>(
++        dlsym(RTLD_NEXT, "_Z23ggml_cuda_op_trellis_idR25ggml_backend_cuda_contextP11ggml_tensor"));
++    GGML_ASSERT(original);
++    original(ctx, dst);
+ }
+ 
+ int ggml_cuda_trellis_moe_mlp_chain(const ggml_cgraph * cgraph, int i) {
+@@ -993,8 +987,23 @@
+     ggml_tensor * down = nodes[3];
+ 
+     // Raw gate & up products (skipping output RHT + post, which fuse into swiglu_rht_prep_moe_k)
+-    trellis_id_fast(ctx, gate, false);
+-    trellis_id_fast(ctx, up, false);
++    const ggml_tensor * routed = down->src[2];
++    const int slots = routed->ne[0] * routed->ne[1];
++    const int32_t *flat = static_cast<const int32_t*>(routed->data);
++    ggml_cuda_pool_alloc<int32_t> flat_ids(ctx.pool());
++    if (routed->ne[1] > 1 && routed->nb[1] != sizeof(int32_t) * 8) {
++        flat_ids.alloc(slots);
++        flat = flat_ids.ptr;
++    }
++    if (!p1_gate_up(ctx, gate, up, flat_ids.ptr)) {
++        if (flat_ids.ptr) {
++            p1_flatten_ids<<<1, slots, 0, ctx.stream()>>>(flat_ids.ptr, static_cast<const int32_t*>(routed->data),
++                                                          routed->nb[1] / sizeof(int32_t));
++            CUDA_CHECK(cudaGetLastError());
++        }
++        p1_rows(ctx, gate, false);
++        p1_rows(ctx, up, false);
++    }
+ 
+     const ggml_tensor * wd     = down->src[0];
+     const ggml_tensor * ids    = down->src[2];
+@@ -1005,7 +1014,7 @@
+     const ggml_tensor * post_g = gate->src[5];
+     const ggml_tensor * post_u = up->src[5];
+ 
+-    const int64_t K = pre_d->ne[0], N = post_d->ne[0], n_used = ids->ne[0];
++    const int64_t K = pre_d->ne[0], N = post_d->ne[0], n_used = slots;
+     const int32_t * dd = (const int32_t *) down->op_params;
+     const int rows_kind = dd[0], rows_block = dd[1], cols_block = dd[4];
+     const int bits = eb_d != nullptr ? 0 : ((int) wd->type - (int) GGML_TYPE_TRL1 + 1);
+@@ -1015,7 +1024,7 @@
+     const int post_u_f16 = post_u->type == GGML_TYPE_F16 ? 1 : 0;
+     const int pre_d_f16  = pre_d->type  == GGML_TYPE_F16 ? 1 : 0;
+     const int post_d_f16 = post_d->type == GGML_TYPE_F16 ? 1 : 0;
+-    const int flags = (out_fused ? TQ_HAD128_OUT : 0) | (post_d_f16 ? TQ_POST_F16 : 0);
++    const int flags = (out_fused ? TQ_HAD128_OUT : 0) | (post_d_f16 ? TQ_POST_F16 : 0) | (ids->ne[1] > 1 ? P1_EXPERT_BATCH : 0);
+     const void * gemv_post = out_rht ? nullptr : post_d->data;
+ 
+     const size_t wsb = tq_gemv_moe_workspace_bytes((int) K, (int) N, (int) n_used);
+@@ -1033,7 +1042,7 @@
+         (int) K, (int) N, eb_d != nullptr ? 0 : (int64_t) wd->nb[2],
+         s16_d->data, (int64_t) (s16_d->nb[1] / sizeof(uint16_t)), TQ_INT8_MULT,
+         (const float *) gate->data, (const float *) up->data,
+-        (const int32_t *) ids->data, (int) n_used, cols_block,
++        flat, (int) n_used, cols_block,
+         post_g->data, post_g_stride, post_g_f16,
+         post_u->data, post_u_stride, post_u_f16,
+         pre_d->data, pre_d_stride, pre_d_f16,
+@@ -1041,7 +1050,7 @@
+         flags, ws, wsb, stream));
+     if (out_rht) {
+         TRELLIS_CHECK(tq_rht_moe_out_ex(
+-            (float *) down->data, (int) N, (const int32_t *) ids->data, (int) n_used, rows_block,
++            (float *) down->data, (int) N, flat, (int) n_used, rows_block,
+             post_d->data, post_d_stride, post_d_f16, stream));
+     }
+ }

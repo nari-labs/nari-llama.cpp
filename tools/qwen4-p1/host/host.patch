@@ -1,0 +1,868 @@
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -4210,17 +4210,21 @@
+         int                   n_desc) {
+     GGML_ASSERT(w->type == GGML_TYPE_I8 && ggml_is_vector(w));
+     GGML_ASSERT(expert_band != NULL && expert_band->type == GGML_TYPE_I32 && expert_band->ne[0] == 2);
+-    const int64_t K = pre->ne[0];
+-    const int64_t N = post->ne[0];
+-    const int64_t E = pre->ne[1];
++    const bool packed = pre->type == GGML_TYPE_I8 && post->type == GGML_TYPE_I8;
++    const int64_t K = packed ? x->ne[0] : pre->ne[0];
++    const int64_t N = packed ? 2560 - K : post->ne[0];
++    const int64_t E = packed ? 256 : pre->ne[1];
++    GGML_ASSERT(!packed || ((K == 2048 || K == 512) && ggml_is_vector(pre) && ggml_is_vector(post)));
+     GGML_ASSERT(expert_band->ne[1] == E);
+     GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] == K && x->ne[3] == 1);
+     GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[2] == 1 && ids->ne[3] == 1);
+     GGML_ASSERT(ids->ne[1] == x->ne[2]);
+     GGML_ASSERT(ids->ne[0] % x->ne[1] == 0);
+     GGML_ASSERT(s16->type == GGML_TYPE_F16 && s16->ne[0] == K / 16 && s16->ne[1] == E);
+-    GGML_ASSERT((pre->type == GGML_TYPE_F32 || pre->type == GGML_TYPE_F16) && pre->ne[0] == K && pre->ne[1] == E);
+-    GGML_ASSERT((post->type == GGML_TYPE_F32 || post->type == GGML_TYPE_F16) && post->ne[0] == N && post->ne[1] == E);
++    if (!packed) {
++        GGML_ASSERT((pre->type == GGML_TYPE_F32 || pre->type == GGML_TYPE_F16 || pre->type == GGML_TYPE_I8) && pre->ne[0] == K && pre->ne[1] == E);
++        GGML_ASSERT((post->type == GGML_TYPE_F32 || post->type == GGML_TYPE_F16) && post->ne[0] == N && post->ne[1] == E);
++    }
+     GGML_ASSERT(pin == NULL || (pin->type == GGML_TYPE_I32 && pin->ne[0] == K && pin->ne[1] == E));
+     GGML_ASSERT(pout == NULL || (pout->type == GGML_TYPE_I32 && pout->ne[0] == N && pout->ne[1] == E));
+     GGML_ASSERT(ggml_trellis_desc_supported(K, N, desc, n_desc));
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2709,8 +2709,45 @@
+     llama_trellis_weight tw;
+     if (is_moe) {
+         tw.s16  = side("trellis_s16",  {K / 16, E}, 0);
+-        tw.pre  = side("trellis_pre",  {K,      E}, 0);
+-        tw.post = side("trellis_post", {N,      E}, 0);
++        // The distinct side name keeps this private encoding out of ordinary GGUF readers.
++        const std::string suffix = base.empty() ? "trellis_ps8" : base + ".trellis_ps8";
++        const LLM_TN_IMPL ps8(tn.arch, tn.tensor, suffix.c_str(), tn.bid, tn.xid);
++        const bool compact = is_banded && ml.get_tensor_meta(ps8.str().c_str()) != nullptr;
++        auto packed_meta = [&](const char * what) -> ggml_tensor * {
++            const std::string key = base.empty() ? std::string(what) : base + "." + what;
++            const LLM_TN_IMPL entry(tn.arch, tn.tensor, key.c_str(), tn.bid, tn.xid);
++            return ml.get_tensor_meta(entry.str().c_str());
++        };
++        const auto * in5 = is_banded ? packed_meta("trellis_in5") : nullptr;
++        const auto * ou10 = is_banded ? packed_meta("trellis_ou10") : nullptr;
++        if (in5 || ou10) {
++            if (!in5 || !ou10 || compact || E != 256 || (K != 512 && K != 2048) || N + K != 2560 ||
++                packed_meta("trellis_pre") || packed_meta("trellis_post")) {
++                throw std::runtime_error("trellis: inconsistent packed scale layout");
++            }
++            auto load_packed = [&](const ggml_tensor * meta, const char * what, int64_t cols, int bits) {
++                const int64_t size = meta->ne[0];
++                const int64_t min_bytes = cols / 8 + 32 * bits * cols + 4 * (cols + 1);
++                if (meta->type != GGML_TYPE_I8 || !ggml_is_vector(meta) || size % 32 ||
++                    size < min_bytes || size > min_bytes + 4 * cols * 256 + 31) {
++                    throw std::runtime_error("trellis: invalid packed scale size");
++                }
++                return side(what, {size, 1}, 0);
++            };
++            tw.pre  = load_packed(in5, "trellis_in5", K, 5);
++            tw.post = load_packed(ou10, "trellis_ou10", N, 10);
++        } else {
++            tw.pre = side(compact ? "trellis_ps8" : "trellis_pre", {K, E}, 0);
++            if (compact) {
++                check_trellis_type(tw.pre, GGML_TYPE_I8);
++            } else if (tw.pre->type == GGML_TYPE_I8) {
++                throw std::runtime_error("trellis: unmarked compact scales");
++            }
++            tw.post = side("trellis_post", {N, E}, 0);
++            if (tw.post->type == GGML_TYPE_I8) {
++                throw std::runtime_error("trellis: unmarked packed post scales");
++            }
++        }
+         tw.pin  = side("trellis_pin",  {K,      E}, TENSOR_NOT_REQUIRED);
+         tw.pout = side("trellis_pout", {N,      E}, TENSOR_NOT_REQUIRED);
+         if (is_banded) {
+@@ -2726,10 +2763,10 @@
+     }
+     check_trellis_type(tw.s16,  GGML_TYPE_F16);
+     if (is_moe) {
+-        if (tw.pre != nullptr && tw.pre->type != GGML_TYPE_F32 && tw.pre->type != GGML_TYPE_F16) {
++        if (tw.pre != nullptr && tw.pre->type != GGML_TYPE_F32 && tw.pre->type != GGML_TYPE_F16 && tw.pre->type != GGML_TYPE_I8) {
+             throw std::runtime_error(format("trellis: %s is %s, expected f32 or f16", ggml_get_name(tw.pre), ggml_type_name(tw.pre->type)));
+         }
+-        if (tw.post != nullptr && tw.post->type != GGML_TYPE_F32 && tw.post->type != GGML_TYPE_F16) {
++        if (tw.post != nullptr && tw.post->type != GGML_TYPE_F32 && tw.post->type != GGML_TYPE_F16 && tw.post->type != GGML_TYPE_I8) {
+             throw std::runtime_error(format("trellis: %s is %s, expected f32 or f16", ggml_get_name(tw.post), ggml_type_name(tw.post->type)));
+         }
+     } else {
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1240,9 +1240,16 @@
+         return cur;
+     }
+ 
++    ggml_tensor * router = model.layers[il].ffn_gate_inp;
++    if (router->type == GGML_TYPE_BF16) {
++        // Materialize only the current gate, after the preceding layer has finished.
++        ggml_build_forward_expand(gf, cur);
++        router = ggml_cast(ctx0, router, GGML_TYPE_F32);
++    }
++
+     ggml_tensor * moe_out =
+         build_moe_ffn(cur,
+-            model.layers[il].ffn_gate_inp,
++            router,
+             model.layers[il].ffn_up_exps,
+             model.layers[il].ffn_gate_exps,
+             model.layers[il].ffn_down_exps,
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -1,4 +1,6 @@
+ #include "llama-memory-hybrid-idx.h"
++#include <numeric>
++#include <unordered_set>
+ 
+ #include "llama-impl.h"
+ #include "llama-batch.h"
+@@ -66,14 +68,33 @@
+         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
+ 
+         return new llama_kv_cache(
+-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
++            model, no_alloc, hparams_idx,
++            (model.arch == LLM_ARCH_QWEN4EXP && type_k == GGML_TYPE_Q8_0 &&
++             (type_v == GGML_TYPE_Q8_0 || type_v == GGML_TYPE_Q4_0)) ? GGML_TYPE_Q4_0 : type_k,
++            type_v, v_trans, offload, unified,
+             kv_size, n_seq_max, n_swa, swa_type,
+             nullptr, filter_idx, nullptr, nullptr, "idx_");
+     }()) {}
+ 
++// Only the paired P1 CUDA attention kernel follows the physical row IDs.
++// Ordinary flash attention requires a contiguous sequence of KV streams.
++extern "C" bool p1_sealkv_indirect_rows() __attribute__((weak));
++
+ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
+     do {
++        const auto * attn = get_mem_attn();
++        // The KV allocator enumerates streams in order. Repeated tokens
++        // within each stream are fine. Fall back if stream order changes.
++        const auto & batch = balloc.get_batch();
++        bool ordered = true;
++        for (int i = 0; ordered && i < batch.n_tokens; ++i) {
++            ordered = batch.n_seq_id[i] == 1 && (i == 0 || batch.seq_id[i][0] >= batch.seq_id[i - 1][0]);
++        }
++        const bool indirect = ordered && p1_sealkv_indirect_rows && p1_sealkv_indirect_rows() &&
++                attn->get_n_stream() > 1 && attn->get_n_stream() <= 8 &&
++                attn->type_k() == GGML_TYPE_Q4_0 && attn->type_v() == GGML_TYPE_Q4_0 &&
++                get_kpool() == 4 && get_kpool_by_order();
+         balloc.split_reset();
+ 
+         // follow the recurrent pattern for creating the ubatch splits
+@@ -94,7 +115,7 @@
+                 //   so that the rollback snapshots remain valid
+                 const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
+ 
+-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
++                ubatch = balloc.split_equal(n_ubatch, !unified && !indirect, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+             }
+ 
+             if (ubatch.n_tokens == 0) {
+@@ -121,6 +142,17 @@
+         if (heads_attn.empty()) {
+             LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches\n", __func__);
+             return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
++        }
++
++        if (indirect) {
++            // The view still starts at the lowest active stream. Its batch
++            // dimension is the number of queries per position, excluding
++            // any holes. Keep strm and idxs unchanged for physical writes,
++            // the sparse index and the per-sequence attention mask.
++            for (auto & view : heads_attn) {
++                GGML_ASSERT(view.n_stream() && view.s0 + view.n_stream() <= attn->get_n_stream());
++                view.s1 = view.s0 + view.n_stream() - 1;
++            }
+         }
+ 
+         // the indexer uses the attention cache's slot layout; a separate one can drift from it
+@@ -340,6 +372,8 @@
+ 
+         // Where the pool scan stopped, so an append resumes instead of starting over.
+         size_t j_next = 0;
++        // Verified prefix of stream-local rows 0, 1, ... in sequence order.
++        size_t linear = 0;
+     };
+ 
+     std::array<seq, LLAMA_MAX_SEQ> seqs;
+@@ -349,9 +383,7 @@
+ 
+ // Which pools of the layout the current ubatch must re-pool, in the layout's pool order.
+ struct llama_memory_hybrid_idx_context::kpool_state {
+-    std::vector<uint32_t> is_new;
+-    std::vector<uint32_t> rep_gen; // per global cell, the generation that last marked a pool with that rep
+-    uint32_t generation = 0;
++    std::vector<uint32_t> fresh; // sorted, unique offsets in layout order
+ 
+     uint32_t n_pool_real = 0;
+     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
+@@ -363,6 +395,12 @@
+ 
+ // The last padded pool is always unused.
+ uint32_t kpool_pad(uint32_t n_pool) {
++    // Eight advancing streams add two pools per decode step. Wider
++    // buckets limit graph recapture even at short context lengths.
++    // The extra sentinel and every padding entry are still masked.
++    if (n_pool <= UINT32_MAX - 512) {
++        return GGML_PAD(n_pool + 1, 512u);
++    }
+     return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+ }
+ 
+@@ -422,6 +460,7 @@
+             if (stale != POS_CLEAN) {
+                 const auto cut = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(stale, uint32_t(0)));
+                 sq.cells.erase(cut, sq.cells.end());
++                sq.linear = std::min(sq.linear, sq.cells.size());
+                 while (!sq.pools.empty() && sq.pools.back() + kpool > sq.cells.size()) {
+                     sq.pools.pop_back();
+                 }
+@@ -438,6 +477,7 @@
+         if (!keep) {
+             sq.cells.assign(sp.begin(), sp.end());
+             sq.pools.clear();
++            sq.linear = 0;
+             sq.j_next  = 0;
+             sq.pos_min = sp.empty() ? 0 : sp.begin()->first;
+         }
+@@ -445,6 +485,9 @@
+         // Pools start at the first valid token
+         size_t j = sq.j_next;
+         if (hparams_idx.indexer_kpool_by_order) {
++            while (sq.linear < sq.cells.size() && sq.cells[sq.linear].second == sq.linear) {
++                ++sq.linear;
++            }
+             // consecutive cells in sequence order, whatever their positions
+             for (; j + kpool <= sq.cells.size(); j += kpool) {
+                 sq.pools.push_back((uint32_t) j);
+@@ -647,13 +690,8 @@
+ 
+     st.n_pool_real = lay.n_pool_real;
+     st.n_new       = 0;
+-    if (++st.generation == 0) {
+-        std::fill(st.is_new.begin(),  st.is_new.end(),  0);
+-        std::fill(st.rep_gen.begin(), st.rep_gen.end(), 0);
+-        st.generation = 1;
+-    }
+-    st.is_new.resize(lay.n_pool_real, 0);
+-    st.rep_gen.resize((size_t) kv_size*idx->get_n_stream(), 0);
++    st.fresh.clear();
++    std::unordered_set<size_t> marked;
+ 
+     std::array<uint32_t, LLAMA_MAX_SEQ> pool_start;
+ 
+@@ -662,9 +700,8 @@
+     auto mark = [&](llama_seq_id s, size_t k) {
+         const auto & sq  = lay.seqs[s];
+         const size_t rep = (size_t) sq.strm*kv_size + sq.cells[sq.pools[k] + kpool - 1].second;
+-        if (st.rep_gen[rep] != st.generation) {
+-            st.rep_gen[rep] = st.generation;
+-            st.is_new[pool_start[s] + k] = st.generation;
++        if (marked.insert(rep).second) {
++            st.fresh.push_back(pool_start[s] + k);
+             ++st.n_new;
+         }
+     };
+@@ -688,7 +725,7 @@
+             mark(s, it - sq.pools.begin());
+         }
+     }
+-    GGML_ASSERT(ip == st.is_new.size());
++    GGML_ASSERT(ip == st.n_pool_real);
+ 
+     // the indexer scores only the pools of the ubatch's sequences
+     st.n_pool_ub = 0;
+@@ -726,6 +763,8 @@
+         }
+     }
+ 
++    std::sort(st.fresh.begin(), st.fresh.end());
++
+     // a ubatch touches at most t_s/kpool + 1 pools per sequence, pad to that bound so the graph keeps its shape
+     // as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past n_pool_max
+     const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
+@@ -746,6 +785,9 @@
+ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
+     return kpool_cur().n_new_g;
+ }
++
++extern "C" bool p1_kpool_plan(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *,
++                              const int *, int, int, int) __attribute__((weak));
+ 
+ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+@@ -771,7 +813,7 @@
+     const bool by_order = mem->get_kpool_by_order();
+ 
+     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
+-    GGML_ASSERT(st.is_new.size() == st.n_pool_real);
++    GGML_ASSERT(st.fresh.size() == st.n_new);
+     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
+     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
+@@ -843,7 +885,10 @@
+     // pools are laid out per sequence
+     std::vector<uint32_t>  seq_pool_start(LLAMA_MAX_SEQ, 0);
+     std::vector<llama_pos> pool_end;
+-    pool_end.reserve(n_pool);
++    if (!by_order) {
++        pool_end.reserve(n_pool);
++    }
++    uint32_t n_visible = 0;
+ 
+     int32_t * pcell = (int32_t *) pool_cells->data;
+     int32_t * pidx  = (int32_t *) pool_idxs->data;
+@@ -855,70 +900,115 @@
+         std::fill(npos, npos + 4*n_new_g, 0);
+     }
+ 
++    // Only the eight independent text streams can use the compressed
++    // transfer. Every slot has a single current token and linear row order.
++    bool generate = p1_kpool_plan && by_order && kpool == 4 && n_tokens == 8 &&
++                    n_stream_kv == 8 && ubatch->n_seqs_unq == 8 && !gm && pool_mask->type == GGML_TYPE_F16;
++    if (generate) {
++        int counts[8] = {};
++        for (int i = 0; i < 8; ++i) {
++            const auto & sq = lay.seqs[i];
++            if (ubatch->n_seq_id[i] != 1 || ubatch->seq_id[i][0] != i || sq.strm != uint32_t(i) ||
++                sq.linear != sq.cells.size() || sq.pools.size() != sq.cells.size()/4 ||
++                size_t(rank[i]+1) != sq.cells.size()) {
++                generate = false;
++                break;
++            }
++            counts[i] = int(sq.pools.size());
++        }
++        if (generate) {
++            generate = p1_kpool_plan(pool_cells, pool_idxs, pool_mask, counts,
++                                     int(kv_size), sentinel, int(dummy_cell));
++        }
++    }
++
+     // the reps of all pools, the padded new entries must not write them
+     const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
+-    std::vector<uint8_t> is_rep(n_new_g > n_new ? n_cells : 0, 0);
++    // At most n_pool_real distinct cells are reserved. The first n_pool_real + padding cells suffice.
++    const auto n_candidates = generate ? int64_t(n_new_g)*4 :
++        std::min<int64_t>(n_cells, int64_t(st.n_pool_real) + n_new_g - n_new);
++    std::vector<uint8_t> is_rep(n_new_g > n_new ? n_candidates : 0, 0);
+ 
+     uint32_t i_new  = 0;
+     uint32_t ip_all = 0;
+     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+         const auto & sq = lay.seqs[s];
+-        seq_pool_start[s] = (uint32_t) pool_end.size();
+-
+-        for (size_t pi = 0; pi < sq.pools.size(); ++pi, ++ip_all) {
+-            const uint32_t j = sq.pools[pi];
+-
+-            // The pooled key lives in the last member's row.
++        seq_pool_start[s] = n_visible;
++        const uint32_t count = sq.pools.size();
++        const uint32_t next = ip_all + count;
++        while (i_new < n_new && st.fresh[i_new] < next) {
++            const uint32_t j = sq.pools[st.fresh[i_new] - ip_all];
+             const uint32_t rep = sq.cells[j + kpool - 1].second;
+-            if (!is_rep.empty()) {
+-                is_rep[gcell(sq, rep)] = 1;
+-            }
+-
+-            if (st.is_new[ip_all] == st.generation) {
+-                GGML_ASSERT(i_new < n_new);
+-                for (uint32_t k = 0; k < kpool; ++k) {
+-                    nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
++            for (uint32_t k = 0; k < kpool; ++k) {
++                nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
++            }
++            nrep[i_new] = gcell(sq, rep);
++            if (npos != nullptr) {
++                // a pooled key is rotated to the M-RoPE position of its first member
++                const uint32_t c = sq.cells[j].second;
++                const auto &   e = mem->get_mem_idx()->get_cells(s).ext_get(c);
++                npos[0*n_new_g + i_new] = sq.cells[j].first;
++                npos[1*n_new_g + i_new] = e.y;
++                npos[2*n_new_g + i_new] = e.x;
++                npos[3*n_new_g + i_new] = sq.cells[j].first;
++            }
++            ++i_new;
++        }
++        ip_all = next;
++        if (!count) {
++            continue;
++        }
++        GGML_ASSERT(!seq_in_ub[s] || n_visible + count < n_pool);
++        if (by_order && kpool == 4 && sq.linear == sq.cells.size()) {
++            // With contiguous rows each complete group ends at row 4*i+3.
++            const size_t first = gcell(sq, 3);
++            const size_t end = std::min(is_rep.size(), first + size_t(count)*4);
++            for (size_t rep = first; rep < end; rep += 4) {
++                is_rep[rep] = 1;
++            }
++            if (seq_in_ub[s]) {
++                if (generate) {
++                    n_visible += count;
++                    continue;
+                 }
+-                nrep[i_new] = gcell(sq, rep);
+-                if (npos != nullptr) {
+-                    // a pooled key is rotated to the M-RoPE position of its first member
+-                    const uint32_t c = sq.cells[j].second;
+-                    const auto &   e = mem->get_mem_idx()->get_cells(s).ext_get(c);
+-                    npos[0*n_new_g + i_new] = sq.cells[j].first;
+-                    npos[1*n_new_g + i_new] = e.y;
+-                    npos[2*n_new_g + i_new] = e.x;
+-                    npos[3*n_new_g + i_new] = sq.cells[j].first;
++                std::iota(pidx + 4*n_visible, pidx + 4*(n_visible + count), 0);
++                for (uint32_t i = 0; i < count; ++i) {
++                    pcell[n_visible + i] = (int32_t) (first + 4*i);
+                 }
+-                ++i_new;
+-            }
+-
++                n_visible += count;
++            }
++            continue;
++        }
++        for (uint32_t j : sq.pools) {
++            const size_t rep = gcell(sq, sq.cells[j + kpool - 1].second);
++            if (rep < is_rep.size()) {
++                is_rep[rep] = 1;
++            }
+             if (!seq_in_ub[s]) {
+                 continue;
+             }
+-
+-            const uint32_t ip = (uint32_t) pool_end.size();
+-            GGML_ASSERT(ip + 1 < n_pool);
+-
+-            pcell[ip] = (int32_t) gcell(sq, rep);
++            pcell[n_visible] = (int32_t) rep;
+             for (uint32_t k = 0; k < kpool; ++k) {
+-                pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
+-            }
+-
+-            pool_end.push_back(sq.cells[j + kpool - 1].first);
++                pidx[(size_t) n_visible*kpool + k] = (int32_t) sq.cells[j + k].second;
++            }
++            if (!by_order) {
++                pool_end.push_back(sq.cells[j + kpool - 1].first);
++            }
++            ++n_visible;
+         }
+     }
+     GGML_ASSERT(i_new == n_new);
+-    GGML_ASSERT(ip_all == st.n_pool_real && pool_end.size() == st.n_pool_ub);
++    GGML_ASSERT(ip_all == st.n_pool_real && n_visible == st.n_pool_ub);
+ 
+     // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
+     // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
+     if (n_new_g > n_new) {
+         int64_t pad_cell = 0;
+         for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
+-            while (pad_cell < n_cells && is_rep[pad_cell]) {
++            while (pad_cell < n_candidates && is_rep[pad_cell]) {
+                 ++pad_cell;
+             }
+-            GGML_ASSERT(pad_cell < n_cells);
++            GGML_ASSERT(pad_cell < n_candidates);
+             for (uint32_t k = 0; k < kpool; ++k) {
+                 nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
+             }
+@@ -926,8 +1016,8 @@
+         }
+     }
+ 
+-    const uint32_t n_pool_real = (uint32_t) pool_end.size();
+-    for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
++    const uint32_t n_pool_real = n_visible;
++    for (uint32_t ip = n_pool_real; !generate && ip < n_pool; ++ip) {
+         pcell[ip] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
+         for (uint32_t k = 0; k < kpool; ++k) {
+             pidx[(size_t) ip*kpool + k] = sentinel;
+@@ -945,13 +1035,14 @@
+             const llama_pos    p = ubatch->pos[i];
+ 
+             T * row = data + (size_t) i*n_pool;
+-            std::fill(row, row + n_pool, drop);
+ 
+             const uint32_t p0 = seq_pool_start[s];
+             const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
+             const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
+                 (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
++            std::fill(row, row + p0, drop);
+             std::fill(row + p0, row + p0 + nv, keep);
++            std::fill(row + p0 + nv, row + n_pool, drop);
+ 
+             // Finite visible pools occupy the first min(nv, n_top) ranked slots.
+             if (gm != nullptr) {
+@@ -962,7 +1053,9 @@
+             }
+         }
+     };
+-    if (pool_mask->type == GGML_TYPE_F16) {
++    if (generate) {
++        // The GPU creates the three dense pool tensors from the slot boundaries.
++    } else if (pool_mask->type == GGML_TYPE_F16) {
+         fill_mask((ggml_fp16_t *) pool_mask->data);
+     } else {
+         fill_mask((float *) pool_mask->data);
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2119,6 +2119,52 @@
+         return;
+     }
+ 
++    // Coalesce equally spaced CUDA sampler rows into a single asynchronous
++    // 2D transfer, with the same destination stride as the per-row fallback.
++    auto copy_2d = [&]() -> bool {
++        const size_t rows = tensors.size();
++        if (rows != 8 || !tensors[0] || !tensors[1] || row_offset ||
++                (counts && counts->size() < rows) || stride > dst.size/rows) {
++            return false;
++        }
++        ggml_tensor span = *tensors[0];
++        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, tensors[0]);
++        if (!backend || std::strncmp(ggml_backend_name(backend), "CUDA", 4) ||
++                !span.buffer || !span.data || span.view_src || ggml_type_size(span.type) != sizeof(T) ||
++                (span.type != GGML_TYPE_I32 && span.type != GGML_TYPE_F32)) {
++            return false;
++        }
++        const size_t elements = ggml_nelements(&span);
++        const uintptr_t begin = reinterpret_cast<uintptr_t>(span.data);
++        const size_t pitch = reinterpret_cast<uintptr_t>(tensors[1]->data) - begin;
++        if ((elements != 1 && elements != 20) || elements > stride ||
++                pitch < elements*sizeof(T) || pitch > 4096 || pitch % sizeof(T)) {
++            return false;
++        }
++        for (size_t i = 0; i < rows; ++i) {
++            auto * t = tensors[i];
++            if (!t || t->buffer != span.buffer || t->view_src || t->type != span.type ||
++                    !ggml_is_contiguous(t) || (size_t) ggml_nelements(t) != elements ||
++                    reinterpret_cast<uintptr_t>(t->data) != begin + i*pitch ||
++                    ggml_backend_sched_get_tensor_backend(sched, t) != backend) {
++                return false;
++            }
++        }
++        span.ne[0] = elements;
++        span.ne[1] = rows;
++        span.ne[2] = span.ne[3] = 1;
++        span.nb[1] = pitch;
++        span.nb[2] = span.nb[3] = rows*pitch;
++        ggml_backend_tensor_get_2d_async(backend, &span, dst.data, 0, elements*sizeof(T), rows, pitch, stride*sizeof(T));
++        if (counts) {
++            std::fill_n(counts->begin(), rows, (uint32_t) elements);
++        }
++        return true;
++    };
++    if (copy_2d()) {
++        return;
++    }
++
+     for (size_t i = 0; i < tensors.size(); ++i) {
+         auto * tensor = tensors[i];
+         if (tensor == nullptr) {
+@@ -2142,6 +2188,13 @@
+     }
+ }
+ 
++// An older host omits this symbol. Its common sampler must then keep the
++// native CPU grammar path because the original logits may be unavailable.
++extern "C" LLAMA_API bool p1_context_keeps_proposal_logits();
++extern "C" bool p1_context_keeps_proposal_logits() {
++    return true;
++}
++
+ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
+     for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
+         if (!ubatch.output[i]) {
+@@ -2151,7 +2204,10 @@
+         // Check if the output token has at least one sequence without a backend sampler.
+         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+             llama_seq_id seq_id = ubatch.seq_id[i][j];
+-            if (samplers.find(seq_id) == samplers.end()) {
++            // The P1 proposal consists solely of a top-k operation. Preserve
++            // the original row for grammar rejection and all ambiguous ties.
++            const auto it = samplers.find(seq_id);
++            if (it == samplers.end() || llama_sampler_chain_n(it->second) == 1) {
+                 return true;
+             }
+         }
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -1,3 +1,4 @@
++#include "llama-context.h"
+ #include "sampling.h"
+ 
+ #include "common.h"
+@@ -109,6 +110,13 @@
+     std::vector<T> data;
+ };
+ 
++extern "C" bool p1_context_keeps_proposal_logits() __attribute__((weak));
++
++// Keep the original CPU chain and its RNG. The backend only proposes a
++// superset of top-20 so the twentieth and twenty-first logits can be compared.
++static constexpr int p1_k = 20;
++static constexpr int p1_width = 32;
++
+ struct common_sampler {
+     common_params_sampling params;
+ 
+@@ -129,12 +137,13 @@
+         prev.clear();
+ 
+         llama_sampler_reset(chain);
++        llama_sampler_reset(proposal);
+     }
+ 
+     void set_logits(struct llama_context * ctx, int idx) {
+-        const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
+-        const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
+-        const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
++        const float *       sampled_probs  = ctx->get_sampled_probs_ith(idx);
++        const float *       sampled_logits = ctx->get_sampled_logits_ith(idx);
++        const llama_token * sampled_ids    = ctx->get_sampled_candidates_ith(idx);
+ 
+         const llama_model * model = llama_get_model(ctx);
+         const llama_vocab * vocab = llama_model_get_vocab(model);
+@@ -142,13 +151,13 @@
+         const int n_vocab = llama_vocab_n_tokens(vocab);
+ 
+         if (sampled_probs) {
+-            const uint32_t sampled_probs_count = llama_get_sampled_probs_count_ith(ctx, idx);
++            const uint32_t sampled_probs_count = ctx->get_sampled_probs_count(idx);
+             cur.resize(sampled_probs_count);
+             for (uint32_t i = 0; i < sampled_probs_count; ++i) {
+                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], sampled_probs[i]};
+             }
+         } else if (sampled_logits) {
+-            const uint32_t sampled_logits_count = llama_get_sampled_logits_count_ith(ctx, idx);
++            const uint32_t sampled_logits_count = ctx->get_sampled_logits_count(idx);
+             cur.resize(sampled_logits_count);
+             for (uint32_t i = 0; i < sampled_logits_count; i++) {
+                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
+@@ -170,6 +179,61 @@
+     }
+ 
+     mutable int64_t t_total_us = 0;
++    llama_sampler * proposal = nullptr;
++    int compact_rows = 0;
++    int full_rows = 0;
++
++    // Called only after llama_synchronize. Read the pre-sampling logits on
++    // rejection, including valid tokens outside the backend's candidate set.
++    void load_row(llama_context * ctx, int idx, bool allow_proposal) {
++        if (!proposal) {
++            set_logits(ctx, idx);
++            return;
++        }
++
++        const float * raw = ctx->get_logits_ith(idx);
++        GGML_ASSERT(raw);
++        const int n = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
++        if (allow_proposal && common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING &&
++                try_proposal(ctx, idx, raw, n)) {
++            ++compact_rows;
++            return;
++        }
++        ++full_rows;
++        cur.resize(n);
++        for (int i = 0; i < n; ++i) {
++            cur[i] = {i, raw[i], 0.0f};
++        }
++        cur_p = {cur.data(), cur.size(), -1, false};
++    }
++
++    bool try_proposal(llama_context * ctx, int idx, const float * raw, int n) {
++        const auto * ids = ctx->get_sampled_candidates_ith(idx);
++        const auto * scores = ctx->get_sampled_logits_ith(idx);
++        if (!ids || !scores || ctx->get_sampled_candidates_count(idx) != p1_width ||
++                ctx->get_sampled_logits_count(idx) != p1_width || ctx->get_sampled_probs_ith(idx)) {
++            return false;
++        }
++        cur.resize(p1_width);
++        for (int i = 0; i < p1_width; ++i) {
++            const auto token = ids[i];
++            if (token < 0 || token >= n || !std::isfinite(scores[i]) || scores[i] != raw[token] ||
++                    std::find(ids, ids + i, token) != ids + i) {
++                return false;
++            }
++            cur[i] = {token, scores[i], 0.0f};
++        }
++        std::sort(cur.begin(), cur.end(), [](const auto & a, const auto & b) { return a.logit > b.logit; });
++        // Preserve native partial_sort ordering for ties within top-k or
++        // crossing its cutoff. Only strictly ordered rows can use this path.
++        for (int i = 0; i < p1_k; ++i) {
++            if (!(cur[i].logit > cur[i + 1].logit)) {
++                return false;
++            }
++        }
++        cur_p = {cur.data(), cur.size(), -1, true};
++        return true;
++    }
+ };
+ 
+ std::string common_params_sampling::print() const {
+@@ -427,13 +491,21 @@
+         llama_sampler_chain_add(chain, smpl);
+     }
+ 
+-    if (grmr && params.backend_sampling) {
++    // Match the deployed chain, including the effective first sampler.
++    // A model suppress list can insert a bias even when the request has none.
++    const bool use_proposal = grmr && params.backend_sampling && p1_context_keeps_proposal_logits &&
++        p1_context_keeps_proposal_logits() && llama_vocab_n_tokens(vocab) == 248320 &&
++        !params.n_probs && !params.mirostat && params.logit_bias.empty() && params.top_k == p1_k &&
++        params.samplers.size() == 3 && params.samplers[0] == COMMON_SAMPLER_TYPE_TOP_K &&
++        params.samplers[1] == COMMON_SAMPLER_TYPE_TOP_P && params.samplers[2] == COMMON_SAMPLER_TYPE_TEMPERATURE &&
++        llama_sampler_chain_n(chain) == 4 && !std::strcmp(llama_sampler_name(llama_sampler_chain_get(chain, 0)), "top-k");
++    if (grmr && params.backend_sampling && !use_proposal) {
+         LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
+ 
+         params.backend_sampling = false;
+     }
+ 
+-    if (rbudget && params.backend_sampling) {
++    if (rbudget && params.backend_sampling && !use_proposal) {
+         LOG_WRN("%s: backend sampling is not compatible with reasoning budget, disabling\n", __func__);
+ 
+         params.backend_sampling = false;
+@@ -451,6 +523,10 @@
+         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+     };
+ 
++    if (use_proposal) {
++        result->proposal = llama_sampler_chain_init(lparams);
++        llama_sampler_chain_add(result->proposal, llama_sampler_init_top_k(p1_width));
++    }
+     return result;
+ }
+ 
+@@ -461,6 +537,10 @@
+ 
+     llama_sampler_free(gsmpl->grmr);
+     llama_sampler_free(gsmpl->rbudget);
++    if (gsmpl->compact_rows || gsmpl->full_rows) {
++        LOG_INF("P1 grammar proposals=%d full_rows=%d\n", gsmpl->compact_rows, gsmpl->full_rows);
++    }
++    llama_sampler_free(gsmpl->proposal);
+     llama_sampler_free(gsmpl->chain);
+ 
+     delete gsmpl;
+@@ -524,7 +604,7 @@
+ }
+ 
+ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+-    return new common_sampler {
++    auto * result = new common_sampler {
+         /* .params  = */ gsmpl->params,
+         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
+         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
+@@ -534,6 +614,9 @@
+         /* .cur_p   = */ gsmpl->cur_p,
+         /* .rng     = */ gsmpl->rng,
+     };
++    result->cur_p.data = gsmpl->cur_p.data ? result->cur.data() : nullptr;
++    result->proposal = llama_sampler_clone(gsmpl->proposal);
++    return result;
+ }
+ 
+ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+@@ -547,6 +630,8 @@
+     llama_sampler_copy(src->grmr,    dst->grmr);
+     llama_sampler_copy(src->rbudget, dst->rbudget);
+     llama_sampler_copy(src->chain,   dst->chain);
++    GGML_ASSERT((src->proposal == nullptr) == (dst->proposal == nullptr));
++    llama_sampler_copy(src->proposal, dst->proposal);
+ 
+     dst->params     = src->params;
+     dst->prev       = src->prev;
+@@ -608,7 +693,7 @@
+         return nullptr;
+     }
+ 
+-    return gsmpl->chain;
++    return gsmpl->proposal ? gsmpl->proposal : gsmpl->chain;
+ }
+ 
+ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+@@ -624,12 +709,12 @@
+     auto & chain = gsmpl->chain;
+     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+ 
+-    gsmpl->set_logits(ctx, idx);
++    gsmpl->load_row(ctx, idx, !grammar_first);
+ 
+     // Check if a backend sampler has already sampled a token in which case we
+     // return that token id directly.
+     {
+-        id = llama_get_sampled_token_ith(ctx, idx);
++        id = ctx->get_sampled_token_ith(idx);
+ 
+         if (id != LLAMA_TOKEN_NULL) {
+             LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
+@@ -678,7 +763,7 @@
+ 
+     // resampling:
+     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
+-    gsmpl->set_logits(ctx, idx);
++    gsmpl->load_row(ctx, idx, false);
+ 
+     llama_sampler_apply(rbudget,  &cur_p);
+ 
+--- a/common/CMakeLists.txt
++++ b/common/CMakeLists.txt
+@@ -138,6 +138,8 @@
+ )
+ 
+ target_include_directories(${TARGET} PUBLIC .)
++set_property(SOURCE sampling.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
++    "${CMAKE_CURRENT_SOURCE_DIR}/../src" "${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src")
+ target_link_libraries     (${TARGET} PUBLIC vendor::nlohmann vendor::sheredom)
+ target_compile_features   (${TARGET} PUBLIC cxx_std_17)
+ 
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1307,10 +1307,24 @@
+     GGML_UNUSED(buft);
+ }
+ 
++// The optional P1 kernel consumes compact K/V directly. The standard
++// Flash Attention kernels still need their normal conversion workspace.
++extern "C" void p1_sealkv_attention(ggml_backend_cuda_context &, ggml_tensor *) __attribute__((weak));
++
++static bool p1_uses_sealkv(const ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * v = dst->src[2];
++    return p1_sealkv_attention != nullptr &&
++           q && q->type == GGML_TYPE_F32 && q->ne[0] == 256 && q->ne[2] == 16 &&
++           k && k->type == GGML_TYPE_Q4_0 && k->ne[0] == 256 && k->ne[2] == 2 &&
++           v && v->type == GGML_TYPE_Q4_0 && v->ne[0] == 256 && v->ne[2] == 2;
++}
++
+ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+ 
+-    size_t size = tensor->op == GGML_OP_FLASH_ATTN_EXT
++    size_t size = tensor->op == GGML_OP_FLASH_ATTN_EXT && !p1_uses_sealkv(tensor)
+         ? ggml_cuda_flash_attn_ext_get_alloc_size(buft_ctx->device, tensor)
+         : ggml_nbytes(tensor);
+     int64_t ne0 = tensor->ne[0];
+@@ -2894,7 +2908,11 @@
+             ggml_cuda_op_argsort(ctx, dst);
+             break;
+         case GGML_OP_FLASH_ATTN_EXT:
+-            ggml_cuda_flash_attn_ext(ctx, dst);
++            if (p1_uses_sealkv(dst)) {
++                p1_sealkv_attention(ctx, dst);
++            } else {
++                ggml_cuda_flash_attn_ext(ctx, dst);
++            }
+             break;
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+             ggml_cuda_cross_entropy_loss(ctx, dst);

@@ -64,6 +64,7 @@ struct Args {
     int out_type;
     int64_t out_stride;
     const float* post;
+    int post_f16;
     int had;
     uint32_t mult;
 };
@@ -95,7 +96,10 @@ __device__ __forceinline__ void finish(const Args& a, const float* red, int o0, 
 #pragma unroll
     for (int m = 0; m < 4; ++m) {
         const int o = lane + 32 * m;
-        scale[m] = (a.had ? 0.25f * H128 : 0.25f) * (a.post != nullptr && o < nv ? __ldg(a.post + o0 + o) : 1.f);
+        const float pv = a.post != nullptr && o < nv
+            ? (a.post_f16 ? __half2float(__ldg(reinterpret_cast<const __half*>(a.post) + o0 + o)) : __ldg(a.post + o0 + o))
+            : 1.f;
+        scale[m] = (a.had ? 0.25f * H128 : 0.25f) * pv;
     }
     for (int t = warp; t < a.rows; t += W4) {
         float v[4];
@@ -342,7 +346,8 @@ __global__ void __launch_bounds__(32 * W4, 4) gemv_mixed_k(const __grid_constant
 // ---- prepare: one warp per (row, 128-block) --------------------------------------------------------------------
 
 // one warp's (row t, 128-block c) of one matrix's activations from x's values xv (lane l, i: input 128 c + l + 32 i)
-__device__ __forceinline__ void prep_block(const float (&xv)[4], int t, int c, int groups, const float* __restrict__ pre,
+template <typename PreT = float>
+__device__ __forceinline__ void prep_block(const float (&xv)[4], int t, int c, int groups, const PreT* __restrict__ pre,
                                            int had, const __half* __restrict__ s16, __half* __restrict__ xf,
                                            float* __restrict__ xs) {
     const int lane = threadIdx.x % 32, k0 = 128 * c;
@@ -351,7 +356,7 @@ __device__ __forceinline__ void prep_block(const float (&xv)[4], int t, int c, i
     for (int i = 0; i < 4; ++i) {
         const int k = lane + 32 * i;
         v[i] = xv[i];
-        if (pre != nullptr) v[i] *= pre[k0 + k];
+        if (pre != nullptr) v[i] *= tq::to_f32<PreT>(pre[k0 + k]);
     }
     if (had) {
         tq::hadamard128(v, lane);
@@ -445,7 +450,240 @@ __global__ void __launch_bounds__(THREADS) prepare_rht_k(const float* __restrict
         float v[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = tile[4 * w + i][lane] * c;
-        prep_block(v, 0, (blockIdx.x * B) / 128 + w, 1, nullptr, 0, s16, xf, xs);
+        prep_block<float>(v, 0, (blockIdx.x * B) / 128 + w, 1, nullptr, 0, s16, xf, xs);
+    }
+}
+
+// ---- device-indexed MoE decode (T == 1, n_used experts in parallel, zero host sync) --------------------------------
+
+__device__ __forceinline__ float load_scale_any(const void* p, int f16, int64_t idx) {
+    return f16 ? __half2float(static_cast<const __half*>(p)[idx]) : static_cast<const float*>(p)[idx];
+}
+
+template <typename PreT>
+__global__ void __launch_bounds__(32) prepare_moe_k(const float* __restrict__ x, int64_t x_stride, int ne11, int K,
+                                                    const int32_t* __restrict__ ids, const PreT* __restrict__ pre,
+                                                    int64_t pre_stride, int had, const __half* __restrict__ s16,
+                                                    int64_t s16_stride, char* __restrict__ xf_base, size_t xf_step,
+                                                    char* __restrict__ xs_base, size_t xs_step, int* counters,
+                                                    int count) {
+    const size_t gid = ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t gstride = (size_t)gridDim.y * gridDim.x * blockDim.x;
+    for (size_t i = gid; i < (size_t)count; i += gstride) counters[i] = 0;
+    const int c = blockIdx.x;
+    const int u = blockIdx.y;
+    const int32_t e = ids[u];
+    const int lane = threadIdx.x;
+    const float* xr = x + (int64_t)(u % ne11) * x_stride + 128 * c;
+    const PreT* pre_e = pre != nullptr ? pre + (int64_t)e * pre_stride : nullptr;
+    const __half* s16_e = s16 != nullptr ? s16 + (int64_t)e * s16_stride : nullptr;
+    __half* xf_u = reinterpret_cast<__half*>(xf_base + (size_t)u * xf_step);
+    float* xs_u = reinterpret_cast<float*>(xs_base + (size_t)u * xs_step);
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = xr[lane + 32 * i];
+    prep_block<PreT>(v, 0, c, 1, pre_e, had, s16_e, xf_u, xs_u);
+}
+
+template <int B, int THREADS, typename PreT>
+__global__ void __launch_bounds__(THREADS) prepare_rht_moe_k(const float* __restrict__ x, int64_t x_stride, int ne11,
+                                                              const int32_t* __restrict__ ids,
+                                                              const PreT* __restrict__ pre, int64_t pre_stride,
+                                                              float c, const __half* __restrict__ s16,
+                                                              int64_t s16_stride, char* __restrict__ xf_base,
+                                                              size_t xf_step, char* __restrict__ xs_base,
+                                                              size_t xs_step, int* counters, int count) {
+    const size_t gid = ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t gstride = (size_t)gridDim.y * gridDim.x * blockDim.x;
+    for (size_t i = gid; i < (size_t)count; i += gstride) counters[i] = 0;
+    const int u = blockIdx.y;
+    const int32_t e = ids[u];
+    const float* xu = x + (int64_t)(u % ne11) * x_stride;
+    const PreT* pre_e = pre != nullptr ? pre + (int64_t)e * pre_stride : nullptr;
+    const __half* s16_e = s16 != nullptr ? s16 + (int64_t)e * s16_stride : nullptr;
+    __half* xf_u = reinterpret_cast<__half*>(xf_base + (size_t)u * xf_step);
+    float* xs_u = reinterpret_cast<float*>(xs_base + (size_t)u * xs_step);
+    __shared__ float tile[B / 32][33];
+    tq::rht_row_stages<B, THREADS, PreT>(xu, nullptr, pre_e, blockIdx.x * B, tile);
+    const int lane = threadIdx.x % 32;
+    for (int w = threadIdx.x / 32; w < B / 128; w += THREADS / 32) {
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = tile[4 * w + i][lane] * c;
+        prep_block<float>(v, 0, (blockIdx.x * B) / 128 + w, 1, nullptr, 0, s16_e, xf_u, xs_u);
+    }
+}
+
+struct MoeArgs {
+    Args base;
+    const int32_t* ids;
+    const int32_t* expert_band; // nullptr: uniform bits; non-null: [2, E] (bits, byte_offset/16)
+    int64_t codes_stride_w;
+    int64_t post_stride_f;      // element stride (F32 or F16 depending on base.post_f16)
+    size_t xf_step_w;
+    size_t xs_step_f;
+    size_t part_step_f;
+    int cbs;
+    size_t out_step_bytes;
+};
+
+template <int K, int D>
+__global__ void __launch_bounds__(32 * W4, (Occ<K, 1, true>::CTAS)) gemv_moe_k(MoeArgs ma) {
+    tq::launch_dependents();
+    const int u = blockIdx.z;
+    const int32_t e = ma.ids[u];
+    Args a = ma.base;
+    a.rows = 1;
+    a.codes = ma.base.codes + (int64_t)e * ma.codes_stride_w;
+    a.xf = ma.base.xf + (size_t)u * ma.xf_step_w;
+    a.xs = ma.base.xs + (size_t)u * ma.xs_step_f;
+    a.ws = ma.base.ws + (size_t)u * ma.part_step_f;
+    a.counters = ma.base.counters + u * ma.cbs;
+    a.out = static_cast<char*>(ma.base.out) + (size_t)u * ma.out_step_bytes;
+    if (ma.base.post != nullptr) {
+        a.post = ma.base.post_f16
+            ? reinterpret_cast<const float*>(reinterpret_cast<const __half*>(ma.base.post) + (int64_t)e * ma.post_stride_f)
+            : ma.base.post + (int64_t)e * ma.post_stride_f;
+    }
+    gemv_body<K, 1, D, true>(a, blockIdx.x, blockIdx.y);
+}
+
+__global__ void __launch_bounds__(32 * W4, 4) gemv_moe_banded_k(const __grid_constant__ MoeArgs ma) {
+    tq::launch_dependents();
+    const int u = blockIdx.z;
+    const int32_t e = ma.ids[u];
+    const int bits = ma.expert_band[2 * e];
+    const int32_t off16 = ma.expert_band[2 * e + 1];
+    Args a = ma.base;
+    a.rows = 1;
+    a.codes = ma.base.codes + (int64_t)off16 * 4;
+    a.xf = ma.base.xf + (size_t)u * ma.xf_step_w;
+    a.xs = ma.base.xs + (size_t)u * ma.xs_step_f;
+    a.ws = ma.base.ws + (size_t)u * ma.part_step_f;
+    a.counters = ma.base.counters + u * ma.cbs;
+    a.out = static_cast<char*>(ma.base.out) + (size_t)u * ma.out_step_bytes;
+    if (ma.base.post != nullptr) {
+        a.post = ma.base.post_f16
+            ? reinterpret_cast<const float*>(reinterpret_cast<const __half*>(ma.base.post) + (int64_t)e * ma.post_stride_f)
+            : ma.base.post + (int64_t)e * ma.post_stride_f;
+    }
+    switch (bits) {
+        case 1: gemv_body<1, 1, 1, true>(a, blockIdx.x, blockIdx.y); break;
+        case 2: gemv_body<2, 1, 1, true>(a, blockIdx.x, blockIdx.y); break;
+        case 3: gemv_body<3, 1, 1, true>(a, blockIdx.x, blockIdx.y); break;
+        case 4: gemv_body<4, 1, 1, true>(a, blockIdx.x, blockIdx.y); break;
+        case 5: gemv_body<5, 1, 1, true>(a, blockIdx.x, blockIdx.y); break;
+        case 6: gemv_body<6, 1, 1, true>(a, blockIdx.x, blockIdx.y); break;
+    }
+}
+
+template <int B, int THREADS>
+__global__ void __launch_bounds__(THREADS) swiglu_rht_prep_moe_k(
+    const float* __restrict__ raw_gate, const float* __restrict__ raw_up, int K,
+    const int32_t* __restrict__ ids, const void* __restrict__ post_g, int64_t post_g_stride, int post_g_f16,
+    const void* __restrict__ post_u, int64_t post_u_stride, int post_u_f16, const void* __restrict__ pre_d,
+    int64_t pre_d_stride, int pre_d_f16, float c, const __half* __restrict__ s16_d, int64_t s16_stride,
+    char* __restrict__ xf_base, size_t xf_step, char* __restrict__ xs_base, size_t xs_step, int* counters, int count) {
+    const size_t gid = ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t gstride = (size_t)gridDim.y * gridDim.x * blockDim.x;
+    for (size_t i = gid; i < (size_t)count; i += gstride) counters[i] = 0;
+
+    const int u = blockIdx.y;
+    const int32_t e = ids[u];
+    const int base = blockIdx.x * B;
+    const float* g_u = raw_gate + (int64_t)u * K;
+    const float* u_u = raw_up + (int64_t)u * K;
+    const int64_t pg_off = (int64_t)e * post_g_stride;
+    const int64_t pu_off = (int64_t)e * post_u_stride;
+    const int64_t pd_off = (int64_t)e * pre_d_stride;
+    const __half* s16_e = s16_d != nullptr ? s16_d + (int64_t)e * s16_stride : nullptr;
+    __half* xf_u = reinterpret_cast<__half*>(xf_base + (size_t)u * xf_step);
+    float* xs_u = reinterpret_cast<float*>(xs_base + (size_t)u * xs_step);
+
+    __shared__ float tile_g[B / 32][33];
+    __shared__ float tile_u[B / 32][33];
+    tq::rht_row_stages<B, THREADS>(g_u, nullptr, (const float*)nullptr, base, tile_g);
+    tq::rht_row_stages<B, THREADS>(u_u, nullptr, (const float*)nullptr, base, tile_u);
+
+    constexpr int VALUES = B / THREADS;
+    constexpr int COL = B < 1024 ? B / 32 : 32;
+    const int tid = threadIdx.x, lane = tid % 32;
+    float v[VALUES];
+#pragma unroll
+    for (int i = 0; i < VALUES; ++i) {
+        const int k = tid + i * THREADS;
+        const float gv = tile_g[k / 32][lane] * c * load_scale_any(post_g, post_g_f16, pg_off + base + k);
+        const float uv = tile_u[k / 32][lane] * c * load_scale_any(post_u, post_u_f16, pu_off + base + k);
+        const float sv = (gv / (1.0f + expf(-gv))) * uv * load_scale_any(pre_d, pre_d_f16, pd_off + base + k);
+        float x = sv;
+#pragma unroll
+        for (int h = 1; h < 32; h *= 2) {
+            const float other = __shfl_xor_sync(0xffffffff, x, h);
+            x = (lane & h) ? other - x : x + other;
+        }
+        v[i] = x;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < VALUES; ++i) {
+        const int k = tid + i * THREADS;
+        tile_g[k / 32][lane] = v[i];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < VALUES; ++i) {
+        const int t = tid + i * THREADS;
+        v[i] = tile_g[t / (32 * COL) * COL + t % COL][t / COL % 32];
+#pragma unroll
+        for (int h = 1; h < COL; h *= 2) {
+            const float other = __shfl_xor_sync(0xffffffff, v[i], h);
+            v[i] = (lane & h) ? other - v[i] : v[i] + other;
+        }
+    }
+#pragma unroll
+    for (int step = 1024 / THREADS; step < VALUES; step *= 2) {
+#pragma unroll
+        for (int i = 0; i < VALUES; ++i) {
+            if (!(i & step)) {
+                const float a = v[i], b = v[i + step];
+                v[i] = a + b;
+                v[i + step] = a - b;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < VALUES; ++i) {
+        const int t = tid + i * THREADS;
+        tile_g[t / (32 * COL) * COL + t % COL][t / COL % 32] = v[i];
+    }
+    __syncthreads();
+
+    for (int w = tid / 32; w < B / 128; w += THREADS / 32) {
+        float bv[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) bv[i] = tile_g[4 * w + i][lane] * c;
+        prep_block<float>(bv, 0, (blockIdx.x * B) / 128 + w, 1, nullptr, 0, s16_e, xf_u, xs_u);
+    }
+}
+
+template <int B, int THREADS, typename PostT>
+__global__ void __launch_bounds__(THREADS) rht_moe_out_k(float* __restrict__ y, int N, const int32_t* __restrict__ ids,
+                                                          const PostT* __restrict__ post, int64_t post_stride,
+                                                          float c) {
+    __shared__ float tile[B / 32][33];
+    const int u = blockIdx.y;
+    const int32_t e = ids[u];
+    float* yu = y + (int64_t)u * N;
+    const PostT* post_e = post != nullptr ? post + (int64_t)e * post_stride : nullptr;
+    const int base = blockIdx.x * B;
+    tq::rht_row_stages<B, THREADS>(yu, nullptr, (const float*)nullptr, base, tile);
+    constexpr int VALUES = B / THREADS;
+    const int tid = threadIdx.x;
+#pragma unroll
+    for (int i = 0; i < VALUES; ++i) {
+        const int k = tid + i * THREADS;
+        const float val = tile[k / 32][k % 32] * c;
+        yu[base + k] = post_e != nullptr ? val * tq::to_f32<PostT>(post_e[base + k]) : val;
     }
 }
 
@@ -564,7 +802,7 @@ size_t group_layout(int n, const tq_matrix* ms, int rows, size_t* xf, size_t* xs
 int gemv_prepared(const tq_matrix* m, int rows, char* w, const Layout& l, void* out, tq_dtype out_type,
                   int64_t out_stride, const float* post, int flags, cudaStream_t s) {
     const int kt = m->K / 16, nt = m->N / 16, kb = split_kb(kt, nt, rows), cbs = (nt + W4 - 1) / W4;
-    Args a;
+    Args a{};
     a.codes = static_cast<const uint32_t*>(m->codes);
     a.kt = kt, a.nt = nt, a.sk = m->tile_stride_k, a.sn = m->tile_stride_n;
     a.xf = reinterpret_cast<const uint32_t*>(w + l.xf);
@@ -606,6 +844,64 @@ cudaError_t prepare(const void* x, tq_dtype xt, int64_t x_stride, int rows, int 
             prepare_k<__half><<<blocks, 32 * warps, 0, s>>>(static_cast<const __half*>(x), x_stride, rows, K, pre, had,
                                                             sc, f, sx, counters, count);
     }
+    return cudaGetLastError();
+}
+
+int split_kb_moe(int kt, int nt, int n_used) {
+    const int cbs = (nt + W4 - 1) / W4, target = 2 * tq::device_sms();
+    int kb = kt < 128 ? kt : 128;
+    while (kb > C4) {
+        const int next = kb - C4, splits = (kt + next - 1) / next;
+        if (cbs * n_used * ((kt + kb - 1) / kb) >= target || splits > max_splits(1)) break;
+        kb = next;
+    }
+    return kb;
+}
+
+struct MoeLayout {
+    size_t counters, xf, xs, part;
+    size_t xf_step, xs_step, part_step;
+    size_t total;
+};
+
+MoeLayout moe_layout(int K, int N, int n_used) {
+    const int kt = K / 16;
+    const int bound = (kt + 127) / 128 > max_splits(1) ? (kt + 127) / 128 : max_splits(1);
+    MoeLayout l;
+    l.counters = 0;
+    l.xf_step = align256((size_t)(K / 128) * 2048);
+    l.xs_step = align256((size_t)(K / 128) * 16 * sizeof(float));
+    l.part_step = align256((size_t)bound * N * sizeof(float));
+    l.xf = TQ_GEMV_COUNTER_BYTES;
+    l.xs = l.xf + (size_t)n_used * l.xf_step;
+    l.part = l.xs + (size_t)n_used * l.xs_step;
+    l.total = l.part + (size_t)n_used * l.part_step;
+    return l;
+}
+
+template <int K>
+cudaError_t launch_moe_k(const MoeArgs& ma, int cbs, int n_used, cudaStream_t s) {
+    constexpr int D = decode_variant<K, 1>();
+    using O = Occ<K, 1, true>;
+    static std::atomic<bool> configured[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 64 && !configured[dev].load(std::memory_order_acquire)) {
+        cudaError_t e =
+            cudaFuncSetAttribute(gemv_moe_k<K, D>, cudaFuncAttributeMaxDynamicSharedMemorySize, O::SMEM);
+        if (e == cudaSuccess)
+            e = cudaFuncSetAttribute(gemv_moe_k<K, D>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        if (e != cudaSuccess) return e;
+        configured[dev].store(true, std::memory_order_release);
+    }
+    gemv_moe_k<K, D><<<dim3(cbs, ma.base.splits, n_used), dim3(32 * W4), O::SMEM, s>>>(ma);
+    return cudaGetLastError();
+}
+
+cudaError_t launch_moe_banded_k(const MoeArgs& ma, int cbs, int n_used, cudaStream_t s) {
+    constexpr int SMEM = Occ<6, 1, true>::SMEM;
+    static_assert(SMEM <= 49152, "gemv_moe_banded_k shared memory fits in 48KB");
+    gemv_moe_banded_k<<<dim3(cbs, ma.base.splits, n_used), dim3(32 * W4), SMEM, s>>>(ma);
     return cudaGetLastError();
 }
 }  // namespace
@@ -739,7 +1035,7 @@ int tq_gemv_group(int n, const tq_matrix* ms, const void* x, tq_dtype x_type, in
     }
     if (cudaError_t e = cudaGetLastError()) return tq::check(e, "tq_gemv_group prepare launch");
     // one GEMV launch per width, the members in their order; counters at each member's offset
-    Args a[MAX_GROUP];
+    Args a[MAX_GROUP] = {};
     int gcb[MAX_GROUP];
     for (int i = 0, cum = 0; i < n; ++i) {
         const tq_matrix* m = &ms[i];
@@ -806,5 +1102,255 @@ int tq_gemv_group(int n, const tq_matrix* ms, const void* x, tq_dtype x_type, in
         if (e != cudaSuccess) return tq::check(e, "tq_gemv_group launch");
     }
     return 0;
+}
+
+size_t tq_gemv_moe_workspace_bytes(int K, int N, int n_used) {
+    if (K <= 0 || N <= 0 || K % 128 || N % 16 || n_used < 1 || n_used > 64) return 0;
+    return moe_layout(K, N, n_used).total;
+}
+
+int tq_gemv_moe_id_ex(const void* codes, int bits, const int32_t* expert_band, int K, int N,
+                      int64_t codes_stride_bytes, const void* s16, int64_t s16_stride_el, uint32_t mult,
+                      const float* x, int64_t x_stride, int ne11, const int32_t* ids, int n_used, int cols_block,
+                      const void* pre, int64_t pre_stride_el, void* out, tq_dtype out_type, const void* post,
+                      int64_t post_stride_el, int flags, void* ws, size_t ws_bytes, void* stream) {
+    if (codes == nullptr || reinterpret_cast<uintptr_t>(codes) % 16 != 0 || K <= 0 || N <= 0 || K % 128 != 0 ||
+        N % 16 != 0)
+        return tq::fail(TQ_E_ARG, "tq_gemv_moe_id_ex: invalid matrix");
+    if (expert_band == nullptr && (bits < 1 || bits > 6 || codes_stride_bytes % 16 != 0))
+        return tq::fail(TQ_E_ARG, "tq_gemv_moe_id_ex: invalid bits or stride");
+    if (x == nullptr || ids == nullptr || out == nullptr || n_used < 1 || n_used > 64 || ne11 < 1 ||
+        x_stride < K || out_type < TQ_F32 || out_type > TQ_F16)
+        return tq::fail(TQ_E_ARG, "tq_gemv_moe_id_ex: invalid args");
+    if (cols_block != 0 && cols_block != 128 &&
+        (cols_block < 256 || cols_block > 4096 || (cols_block & (cols_block - 1)) || K % cols_block))
+        return tq::fail(TQ_E_ARG, "tq_gemv_moe_id_ex: unsupported cols_block");
+    if ((flags & TQ_HAD128_OUT) && N % 128)
+        return tq::fail(TQ_E_ARG, "tq_gemv_moe_id_ex: TQ_HAD128_OUT needs N % 128 == 0");
+    if (tq::device_cc() < 80) return tq::fail(TQ_E_ARCH, "tq_gemv_moe_id_ex: needs sm_80+");
+    const int cbs = (N / 16 + W4 - 1) / W4;
+    if (cbs * n_used > TQ_GEMV_COUNTER_BYTES / (int)sizeof(int))
+        return tq::fail(TQ_E_ARG, "tq_gemv_moe_id_ex: outputs above counter capacity");
+    const MoeLayout l = moe_layout(K, N, n_used);
+    if (ws == nullptr || ws_bytes < l.total || reinterpret_cast<uintptr_t>(ws) % 256)
+        return tq::fail(TQ_E_WORKSPACE, "tq_gemv_moe_id_ex: workspace too small or unaligned");
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    char* w = static_cast<char*>(ws);
+    int* counters = reinterpret_cast<int*>(w + l.counters);
+    const int count = cbs * n_used;
+    const __half* sc = static_cast<const __half*>(s16);
+    const bool pre_f16 = (flags & TQ_PRE_F16) != 0;
+    const bool post_f16 = (flags & TQ_POST_F16) != 0;
+    if (cols_block == 0 || cols_block == 128) {
+        const dim3 grid((unsigned)(K / 128), (unsigned)n_used);
+        if (pre_f16) {
+            prepare_moe_k<__half><<<grid, 32, 0, s>>>(x, x_stride, ne11, K, ids, static_cast<const __half*>(pre),
+                                                      pre_stride_el, cols_block == 128 ? 1 : 0, sc, s16_stride_el,
+                                                      w + l.xf, l.xf_step, w + l.xs, l.xs_step, counters, count);
+        } else {
+            prepare_moe_k<float><<<grid, 32, 0, s>>>(x, x_stride, ne11, K, ids, static_cast<const float*>(pre),
+                                                     pre_stride_el, cols_block == 128 ? 1 : 0, sc, s16_stride_el,
+                                                     w + l.xf, l.xf_step, w + l.xs, l.xs_step, counters, count);
+        }
+    } else {
+        const float c = static_cast<float>(std::pow(static_cast<double>(cols_block), -0.5));
+        const dim3 grid((unsigned)(K / cols_block), (unsigned)n_used);
+#define LAUNCH_PREP_RHT_MOE(B, TH) \
+    if (pre_f16) \
+        prepare_rht_moe_k<B, TH, __half><<<grid, TH, 0, s>>>(x, x_stride, ne11, ids, static_cast<const __half*>(pre), \
+                                                             pre_stride_el, c, sc, s16_stride_el, w + l.xf, \
+                                                             l.xf_step, w + l.xs, l.xs_step, counters, count); \
+    else \
+        prepare_rht_moe_k<B, TH, float><<<grid, TH, 0, s>>>(x, x_stride, ne11, ids, static_cast<const float*>(pre), \
+                                                            pre_stride_el, c, sc, s16_stride_el, w + l.xf, \
+                                                            l.xf_step, w + l.xs, l.xs_step, counters, count);
+        switch (cols_block) {
+            case 256:  LAUNCH_PREP_RHT_MOE(256, 256);   break;
+            case 512:  LAUNCH_PREP_RHT_MOE(512, 512);   break;
+            case 1024: LAUNCH_PREP_RHT_MOE(1024, 1024); break;
+            case 2048: LAUNCH_PREP_RHT_MOE(2048, 1024); break;
+            default:   LAUNCH_PREP_RHT_MOE(4096, 1024); break;
+        }
+#undef LAUNCH_PREP_RHT_MOE
+    }
+    if (cudaError_t e = cudaGetLastError()) return tq::check(e, "tq_gemv_moe_id_ex prepare launch");
+
+    const int kt = K / 16, nt = N / 16, kb = split_kb_moe(kt, nt, n_used);
+    MoeArgs ma{};
+    ma.base.codes = static_cast<const uint32_t*>(codes);
+    ma.base.kt = kt, ma.base.nt = nt, ma.base.sk = 1, ma.base.sn = kt;
+    ma.base.xf = reinterpret_cast<const uint32_t*>(w + l.xf);
+    ma.base.xs = reinterpret_cast<const float*>(w + l.xs);
+    ma.base.rows = 1, ma.base.kb = kb, ma.base.splits = (kt + kb - 1) / kb;
+    ma.base.ws = reinterpret_cast<float*>(w + l.part);
+    ma.base.counters = counters;
+    ma.base.out = out, ma.base.out_type = out_type, ma.base.out_stride = N;
+    ma.base.post = static_cast<const float*>(post);
+    ma.base.post_f16 = post_f16 ? 1 : 0;
+    ma.base.had = (flags & TQ_HAD128_OUT) ? 1 : 0, ma.base.mult = mult;
+    ma.ids = ids;
+    ma.expert_band = expert_band;
+    ma.codes_stride_w = codes_stride_bytes / (int64_t)sizeof(uint32_t);
+    ma.post_stride_f = post_stride_el;
+    ma.xf_step_w = l.xf_step / sizeof(uint32_t);
+    ma.xs_step_f = l.xs_step / sizeof(float);
+    ma.part_step_f = l.part_step / sizeof(float);
+    ma.cbs = cbs;
+    ma.out_step_bytes = (size_t)N * (out_type == TQ_F32 ? sizeof(float) : sizeof(__half));
+
+    cudaError_t e;
+    if (expert_band != nullptr) {
+        e = launch_moe_banded_k(ma, cbs, n_used, s);
+    } else {
+        switch (bits) {
+            case 1: e = launch_moe_k<1>(ma, cbs, n_used, s); break;
+            case 2: e = launch_moe_k<2>(ma, cbs, n_used, s); break;
+            case 3: e = launch_moe_k<3>(ma, cbs, n_used, s); break;
+            case 4: e = launch_moe_k<4>(ma, cbs, n_used, s); break;
+            case 5: e = launch_moe_k<5>(ma, cbs, n_used, s); break;
+            default: e = launch_moe_k<6>(ma, cbs, n_used, s); break;
+        }
+    }
+    return tq::check(e, "tq_gemv_moe_id_ex gemv launch");
+}
+
+int tq_gemv_moe_id(const tq_matrix* m, int64_t codes_stride_bytes, int64_t s16_stride_el, const float* x,
+                   int64_t x_stride, int ne11, const int32_t* ids, int n_used, int cols_block, const float* pre,
+                   int64_t pre_stride, void* out, tq_dtype out_type, const float* post, int64_t post_stride, int flags,
+                   void* ws, size_t ws_bytes, void* stream) {
+    if (int e = tq::check_matrix(m, 128, "tq_gemv_moe_id")) return e;
+    return tq_gemv_moe_id_ex(m->codes, m->bits, nullptr, m->K, m->N, codes_stride_bytes, m->block_scale,
+                             s16_stride_el, m->mult, x, x_stride, ne11, ids, n_used, cols_block, pre, pre_stride, out,
+                             out_type, post, post_stride, flags, ws, ws_bytes, stream);
+}
+
+int tq_rht_moe_out_ex(float* y, int N, const int32_t* ids, int n_used, int block, const void* post,
+                      int64_t post_stride_el, int post_f16, void* stream) {
+    if (y == nullptr || ids == nullptr || N <= 0 || n_used < 1 || n_used > 64 || block < 256 || block > 4096 ||
+        (block & (block - 1)) || N % block)
+        return tq::fail(TQ_E_ARG, "tq_rht_moe_out_ex: invalid args");
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const float c = static_cast<float>(std::pow(static_cast<double>(block), -0.5));
+    const dim3 grid((unsigned)(N / block), (unsigned)n_used);
+#define LAUNCH_RHT_MOE_OUT(B, TH) \
+    if (post_f16) \
+        rht_moe_out_k<B, TH, __half><<<grid, TH, 0, s>>>(y, N, ids, static_cast<const __half*>(post), post_stride_el, c); \
+    else \
+        rht_moe_out_k<B, TH, float><<<grid, TH, 0, s>>>(y, N, ids, static_cast<const float*>(post), post_stride_el, c);
+    switch (block) {
+        case 256:  LAUNCH_RHT_MOE_OUT(256, 256);   break;
+        case 512:  LAUNCH_RHT_MOE_OUT(512, 512);   break;
+        case 1024: LAUNCH_RHT_MOE_OUT(1024, 1024); break;
+        case 2048: LAUNCH_RHT_MOE_OUT(2048, 1024); break;
+        default:   LAUNCH_RHT_MOE_OUT(4096, 1024); break;
+    }
+#undef LAUNCH_RHT_MOE_OUT
+    return tq::check(cudaGetLastError(), "tq_rht_moe_out_ex launch");
+}
+
+int tq_rht_moe_out(float* y, int N, const int32_t* ids, int n_used, int block, const float* post, int64_t post_stride,
+                   void* stream) {
+    return tq_rht_moe_out_ex(y, N, ids, n_used, block, post, post_stride, 0, stream);
+}
+
+int tq_gemv_moe_swiglu_down_ex(const void* codes_down, int bits_down, const int32_t* expert_band_down, int K_down,
+                               int N_down, int64_t codes_stride_bytes, const void* s16_down, int64_t s16_stride_el,
+                               uint32_t mult, const float* raw_gate, const float* raw_up, const int32_t* ids,
+                               int n_used, int block, const void* post_g, int64_t post_g_stride_el, int post_g_f16,
+                               const void* post_u, int64_t post_u_stride_el, int post_u_f16, const void* pre_d,
+                               int64_t pre_d_stride_el, int pre_d_f16, void* out, tq_dtype out_type,
+                               const void* post_d, int64_t post_d_stride_el, int flags, void* ws, size_t ws_bytes,
+                               void* stream) {
+    if (codes_down == nullptr || reinterpret_cast<uintptr_t>(codes_down) % 16 != 0 || K_down <= 0 || N_down <= 0 ||
+        K_down % 128 != 0 || N_down % 16 != 0)
+        return tq::fail(TQ_E_ARG, "tq_gemv_moe_swiglu_down_ex: invalid matrix");
+    if (expert_band_down == nullptr && (bits_down < 1 || bits_down > 6 || codes_stride_bytes % 16 != 0))
+        return tq::fail(TQ_E_ARG, "tq_gemv_moe_swiglu_down_ex: invalid bits or stride");
+    if (raw_gate == nullptr || raw_up == nullptr || ids == nullptr || post_g == nullptr || post_u == nullptr ||
+        pre_d == nullptr || out == nullptr || n_used < 1 || n_used > 64 || out_type < TQ_F32 || out_type > TQ_F16 ||
+        block < 256 || block > 4096 || (block & (block - 1)) || K_down % block)
+        return tq::fail(TQ_E_ARG, "tq_gemv_moe_swiglu_down_ex: invalid args");
+    if ((flags & TQ_HAD128_OUT) && N_down % 128)
+        return tq::fail(TQ_E_ARG, "tq_gemv_moe_swiglu_down_ex: TQ_HAD128_OUT needs N % 128 == 0");
+    if (tq::device_cc() < 80) return tq::fail(TQ_E_ARCH, "tq_gemv_moe_swiglu_down_ex: needs sm_80+");
+    const int cbs = (N_down / 16 + W4 - 1) / W4;
+    if (cbs * n_used > TQ_GEMV_COUNTER_BYTES / (int)sizeof(int))
+        return tq::fail(TQ_E_ARG, "tq_gemv_moe_swiglu_down_ex: outputs above counter capacity");
+    const MoeLayout l = moe_layout(K_down, N_down, n_used);
+    if (ws == nullptr || ws_bytes < l.total || reinterpret_cast<uintptr_t>(ws) % 256)
+        return tq::fail(TQ_E_WORKSPACE, "tq_gemv_moe_swiglu_down_ex: workspace too small or unaligned");
+
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    char* w = static_cast<char*>(ws);
+    int* counters = reinterpret_cast<int*>(w + l.counters);
+    const int count = cbs * n_used;
+    const __half* sc = static_cast<const __half*>(s16_down);
+    const float c = static_cast<float>(std::pow(static_cast<double>(block), -0.5));
+    const dim3 grid((unsigned)(K_down / block), (unsigned)n_used);
+#define LAUNCH_SWIGLU_MOE(B, TH) \
+    swiglu_rht_prep_moe_k<B, TH><<<grid, TH, 0, s>>>( \
+        raw_gate, raw_up, K_down, ids, post_g, post_g_stride_el, post_g_f16, post_u, post_u_stride_el, post_u_f16, \
+        pre_d, pre_d_stride_el, pre_d_f16, c, sc, s16_stride_el, w + l.xf, l.xf_step, w + l.xs, l.xs_step, counters, \
+        count);
+    switch (block) {
+        case 256:  LAUNCH_SWIGLU_MOE(256, 256);   break;
+        case 512:  LAUNCH_SWIGLU_MOE(512, 512);   break;
+        case 1024: LAUNCH_SWIGLU_MOE(1024, 1024); break;
+        case 2048: LAUNCH_SWIGLU_MOE(2048, 1024); break;
+        default:   LAUNCH_SWIGLU_MOE(4096, 1024); break;
+    }
+#undef LAUNCH_SWIGLU_MOE
+    if (cudaError_t e = cudaGetLastError()) return tq::check(e, "tq_gemv_moe_swiglu_down_ex prep launch");
+
+    const int kt = K_down / 16, nt = N_down / 16, kb = split_kb_moe(kt, nt, n_used);
+    MoeArgs ma{};
+    ma.base.codes = static_cast<const uint32_t*>(codes_down);
+    ma.base.kt = kt, ma.base.nt = nt, ma.base.sk = 1, ma.base.sn = kt;
+    ma.base.xf = reinterpret_cast<const uint32_t*>(w + l.xf);
+    ma.base.xs = reinterpret_cast<const float*>(w + l.xs);
+    ma.base.rows = 1, ma.base.kb = kb, ma.base.splits = (kt + kb - 1) / kb;
+    ma.base.ws = reinterpret_cast<float*>(w + l.part);
+    ma.base.counters = counters;
+    ma.base.out = out, ma.base.out_type = out_type, ma.base.out_stride = N_down;
+    ma.base.post = static_cast<const float*>(post_d);
+    ma.base.post_f16 = (flags & TQ_POST_F16) ? 1 : 0;
+    ma.base.had = (flags & TQ_HAD128_OUT) ? 1 : 0, ma.base.mult = mult;
+    ma.ids = ids;
+    ma.expert_band = expert_band_down;
+    ma.codes_stride_w = codes_stride_bytes / (int64_t)sizeof(uint32_t);
+    ma.post_stride_f = post_d_stride_el;
+    ma.xf_step_w = l.xf_step / sizeof(uint32_t);
+    ma.xs_step_f = l.xs_step / sizeof(float);
+    ma.part_step_f = l.part_step / sizeof(float);
+    ma.cbs = cbs;
+    ma.out_step_bytes = (size_t)N_down * (out_type == TQ_F32 ? sizeof(float) : sizeof(__half));
+
+    cudaError_t e;
+    if (expert_band_down != nullptr) {
+        e = launch_moe_banded_k(ma, cbs, n_used, s);
+    } else {
+        switch (bits_down) {
+            case 1: e = launch_moe_k<1>(ma, cbs, n_used, s); break;
+            case 2: e = launch_moe_k<2>(ma, cbs, n_used, s); break;
+            case 3: e = launch_moe_k<3>(ma, cbs, n_used, s); break;
+            case 4: e = launch_moe_k<4>(ma, cbs, n_used, s); break;
+            case 5: e = launch_moe_k<5>(ma, cbs, n_used, s); break;
+            default: e = launch_moe_k<6>(ma, cbs, n_used, s); break;
+        }
+    }
+    return tq::check(e, "tq_gemv_moe_swiglu_down_ex gemv launch");
+}
+
+int tq_gemv_moe_swiglu_down(const tq_matrix* m_down, int64_t codes_stride_bytes, int64_t s16_stride_el,
+                            const float* raw_gate, const float* raw_up, const int32_t* ids, int n_used, int block,
+                            const float* post_g, int64_t post_g_stride, const float* post_u, int64_t post_u_stride,
+                            const float* pre_d, int64_t pre_d_stride, void* out, tq_dtype out_type,
+                            const float* post_d, int64_t post_d_stride, int flags, void* ws, size_t ws_bytes,
+                            void* stream) {
+    if (int e = tq::check_matrix(m_down, 128, "tq_gemv_moe_swiglu_down")) return e;
+    return tq_gemv_moe_swiglu_down_ex(m_down->codes, m_down->bits, nullptr, m_down->K, m_down->N, codes_stride_bytes,
+                                      m_down->block_scale, s16_stride_el, m_down->mult, raw_gate, raw_up, ids, n_used,
+                                      block, post_g, post_g_stride, 0, post_u, post_u_stride, 0, pre_d, pre_d_stride, 0,
+                                      out, out_type, post_d, post_d_stride, flags, ws, ws_bytes, stream);
 }
 }

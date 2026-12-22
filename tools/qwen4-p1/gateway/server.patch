@@ -1,0 +1,204 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -12,6 +12,7 @@
+ #include "server-schema.h"
+ #include "server-slot-sched.h"
+ #include "server-stream.h"
++#include "p1-gateway.h"
+ 
+ #include "build-info.h"
+ #include "common.h"
+@@ -3097,6 +3098,9 @@
+ 
+                     const int id_task = task.id;
+ 
++                    if (!task.p1_session.empty()) {
++                        task.id_slot = p1_gateway::select(slots, task.p1_session);
++                    }
+                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+ 
+                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
+@@ -5537,8 +5541,10 @@
+ 
+     try {
+         std::vector<server_task> tasks;
+-
++        const auto tag = p1_gateway::session(req.headers);
++        const int slot_id = p1_gateway::slot(data, params.n_parallel, tag);
+         const auto & prompt = data.at("prompt");
++        p1_gateway::validate_prompt(prompt, llama_vocab_n_tokens(ctx_server.vocab));
+         // TODO: this log can become very long, put it behind a flag or think about a more compact format
+         //SRV_DBG("Prompt: %s\n", prompt.is_string() ? prompt.get<std::string>().c_str() : prompt.dump(2).c_str());
+ 
+@@ -5563,7 +5569,10 @@
+             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+         }
+ 
+-        // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
++        // Fail before admission so a rejected prompt cannot evict a cached slot.
++        if (inputs.size() != 1) {
++            throw std::invalid_argument("P1 requires one input per request");
++        }
+ 
+         for (size_t i = 0; i < inputs.size(); i++) {
+             server_task task = server_task(type);
+@@ -5571,6 +5580,16 @@
+             task.id = rd.get_new_id();
+ 
+             task.tokens = std::move(inputs[i]);
++            if (task.n_tokens() >= meta->slot_n_ctx) {
++                auto error = format_error_response(
++                        string_format("request (%d tokens) exceeds available context size (%d tokens)",
++                                      task.n_tokens(), meta->slot_n_ctx),
++                        ERROR_TYPE_EXCEED_CONTEXT_SIZE);
++                error["n_prompt_tokens"] = task.n_tokens();
++                error["n_ctx"] = meta->slot_n_ctx;
++                res->error(error);
++                return res;
++            }
+             task.params = server_schema::eval_llama_cmpl_schema(
+                     ctx_server.vocab,
+                     params,
+@@ -5579,7 +5598,8 @@
+ 
+             task.apply_chat_session(chat_session);
+ 
+-            task.id_slot = json_value(data, "id_slot", -1);
++            task.p1_session = tag;
++            task.id_slot = slot_id;
+             sse_ping_interval = task.params.sse_ping_interval;
+ 
+             // OAI-compat
+@@ -5587,17 +5607,16 @@
+             task.params.oaicompat_cmpl_id = completion_id;
+             task.params.oaicompat_model   = meta->model_name;
+ 
+-            // prepare child tasks
+-            if (task.params.n_cmpl > 1) {
+-                int n_children = task.params.n_cmpl - 1;
+-                for (int j = 0; j < n_children; j++) {
+-                    task.add_child(task.id, rd.get_new_id());
+-                }
++            if (task.params.n_cmpl != 1 || task.params.n_cache_reuse != 0) {
++                throw std::invalid_argument("P1 cannot copy or shift KV sequences");
+             }
+ 
+             tasks.push_back(std::move(task));
+         }
+ 
++        if (req.should_stop()) {
++            return res;
++        }
+         rd.post_tasks(std::move(tasks), chat_session);
+     } catch (const std::exception & e) {
+         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+@@ -6232,6 +6251,7 @@
+         auto res = create_response();
+         std::vector<raw_buffer> files;
+         json body = json::parse(req.body);
++        p1_gateway::validate_messages(body);
+         common_chat_session session;
+         json body_parsed = oaicompat_chat_params_parse(
+             ctx_server.vocab,
+@@ -6591,7 +6611,10 @@
+     this->post_anthropic_messages = [this](const server_http_req & req) {
+         auto res = create_response();
+         std::vector<raw_buffer> files;
+-        json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
++        auto raw = json::parse(req.body);
++        p1_gateway::validate_messages(raw);
++        p1_gateway::compact(raw, req.headers);
++        json body = server_chat_convert_anthropic_to_oai(raw);
+         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
+         SRV_DBG("converted request: %s\n", body.dump().c_str());
+         common_chat_session session;
+@@ -7466,6 +7489,8 @@
+             } break;
+         case TASK_RESPONSE_TYPE_ANTHROPIC:
+             {
++                p1_gateway::validate_messages(body);
++                p1_gateway::compact(body, req.headers);
+                 body = server_chat_convert_anthropic_to_oai(body);
+             } break;
+         default:
+--- a/tools/server/server-http.cpp
++++ b/tools/server/server-http.cpp
+@@ -747,7 +747,12 @@
+ static std::map<std::string, std::string> get_headers(const httplib::Request & req) {
+     std::map<std::string, std::string> headers;
+     for (const auto & [key, value] : req.headers) {
+-        headers[key] = value;
++        const auto name = ascii_lower(key);
++        // No detached generation on disconnect and no trusted proxy headers.
++        if (name == "x-conversation-id" || name == "x-baseline-slot") {
++            continue;
++        }
++        headers[name == "x-p1-session" || name == "x-claude-code-compaction" ? name : key] = value;
+     }
+     return headers;
+ }
+@@ -830,6 +835,11 @@
+ void server_http_context::post(const std::string & path, const server_http_context::handler_t & handler) const {
+     handlers.emplace(path, handler);
+     auto callback = [handler](const httplib::Request & req, httplib::Response & res) {
++        if (req.get_header_value_count("x-p1-session") > 1 || req.get_header_value_count("x-claude-code-compaction") > 1) {
++            res.status = 400;
++            res.set_content(R"({"error":{"code":400,"message":"Duplicate P1 request header","type":"invalid_request_error"}})", "application/json");
++            return;
++        }
+         std::string body = req.body;
+         std::map<std::string, uploaded_file> files;
+ 
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -101,11 +101,15 @@
+                 break;
+             }
+         }
+-        // if not tasks found using the slot, just pop the first deferred task (default behavior)
++        // A waiter pinned to another busy slot cannot use this capacity.
+         if (!found) {
+-            QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
+-            queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
+-            queue_tasks_deferred.pop_front();
++            for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
++                if (it->id_slot == -1) {
++                    queue_tasks.emplace_front(std::move(*it));
++                    queue_tasks_deferred.erase(it);
++                    break;
++                }
++            }
+         }
+     }
+     time_last_task = ggml_time_ms();
+@@ -152,6 +156,11 @@
+         }
+         server_task task = std::move(queue_tasks.front());
+         queue_tasks.pop_front();
++        // Cancellation may have been posted while its task was outside the
++        // queue lock, just before that task was deferred or declined.
++        if (task.type == SERVER_TASK_TYPE_CANCEL) {
++            cleanup_pending_task(task.id_target);
++        }
+         lock.unlock();
+ 
+         QUE_DBG("processing task, id = %d\n", task.id);
+@@ -371,7 +380,7 @@
+ }
+ 
+ void server_queue::cleanup_pending_task(int id_target) {
+-    // no need lock because this is called exclusively by post()
++    // Caller holds mutex_tasks.
+     auto rm_func = [id_target](const server_task & task) {
+         return task.id == id_target;
+     };
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -172,6 +172,7 @@
+     // used by SERVER_TASK_TYPE_CANCEL
+     int id_target = -1;
+     int id_slot   = -1;
++    std::string p1_session;
+ 
+     // used by parallel sampling (multiple completions from same prompt)
+     int id_parent  = -1;

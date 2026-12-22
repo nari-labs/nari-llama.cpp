@@ -1,0 +1,267 @@
+--- /dev/null
++++ b/ggml/src/ggml-cuda/libtrellis/include/qwen4-prefill.cuh
+@@ -0,0 +1,14 @@
++#pragma once
++
++#include <cuda_runtime.h>
++
++// Up to eight rows of one expert. Keep its full row count for the split reduction order.
++
++struct qwen4_tile {
++    int first, rows, expert, bits, off16, expert_rows;
++};
++
++size_t qwen4_workspace(int k, int tiles);
++cudaError_t qwen4_prefill(const qwen4_tile * tiles, int count, int k, int n, const void * codes,
++                          const void * pre, const void * post, const void * s16, const float * x, float * y,
++                          char * ws, cudaStream_t stream);
+--- a/ggml/src/ggml-cuda/trellis.cu
++++ b/ggml/src/ggml-cuda/trellis.cu
+@@ -4,6 +4,7 @@
+ 
+ #ifdef GGML_CUDA_TRELLIS
+ #include "libtrellis.h"
++#include "qwen4-prefill.cuh"
+ #include "unary.cuh"
+ 
+ #include <cmath>
+@@ -910,6 +911,43 @@
+     ggml_cuda_pool_alloc<float>   x_sorted(ctx.pool(), (size_t) (K * M));
+     ggml_cuda_pool_alloc<float>   y_sorted(ctx.pool(), (size_t) (N * M));
+ 
++    const ggml_tensor * w = dst->src[0];
++    const ggml_tensor * s16 = dst->src[3];
++    const int32_t * d = (const int32_t *) dst->op_params;
++    std::vector<qwen4_tile> tiles;
++    ggml_cuda_pool_alloc<qwen4_tile> tile_buf(ctx.pool());
++    // Only Qwen4 full-block rotations with contiguous half scales. Keep >64 rows on tq_gemm.
++    if (T >= 2 && T <= 256 && n_used == 8 && E == 256 &&
++        ((K == 512 && N == 2048) || (K == 2048 && N == 512)) &&
++        pre->type == GGML_TYPE_F16 && post->type == GGML_TYPE_F16 && s16->type == GGML_TYPE_F16 &&
++        post->ne[1] == E && s16->ne[0] == K / 16 && s16->ne[1] == E &&
++        ggml_is_contiguous(pre) && ggml_is_contiguous(post) && ggml_is_contiguous(s16) &&
++        !dst->src[6] && !dst->src[7] && d[0] == 1 && d[1] == N && d[3] == 1 && d[4] == K &&
++        ggml_is_contiguous(w) && d[2] == 1 && d[5] == 1 &&
++        (eb ? (ggml_is_contiguous(eb) && eb->ne[1] == E) :
++              (w->ne[0] == K && w->ne[1] == N && w->ne[2] == E))) {
++        const size_t bytes = ggml_nbytes(w);
++        tiles.reserve((size_t) E + (size_t) M / 8);
++        for (int e = 0; e < E; ++e) {
++            const int cnt = counts[e];
++            if (cnt == 0 || cnt > 64) {
++                continue;
++            }
++            const int bits = eb_ptr ? eb_ptr[2 * e] : (int) w->type - (int) GGML_TYPE_TRL1 + 1;
++            const int64_t off = eb_ptr ? (int64_t) eb_ptr[2 * e + 1] * 16 : (int64_t) e * (int64_t) w->nb[2];
++            GGML_ASSERT(bits >= 1 && bits <= 6 && off >= 0 && off % 16 == 0 && off / 16 <= INT32_MAX / 4 &&
++                        (size_t) off <= bytes && (size_t) (K * N * bits / 8) <= bytes - (size_t) off);
++            for (int r = 0; r < cnt; r += 8) {
++                tiles.push_back({offsets[e] + r, std::min(8, cnt - r), e, bits, (int) (off / 16), cnt});
++            }
++        }
++        if (!tiles.empty()) {
++            tile_buf.alloc(tiles.size());
++            CUDA_CHECK(cudaMemcpyAsync(tile_buf.ptr, tiles.data(), tiles.size() * sizeof(qwen4_tile),
++                                       cudaMemcpyHostToDevice, stream));
++        }
++    }
++
+     CUDA_CHECK(cudaMemcpyAsync(maps_dev.ptr, maps_host.data(), (size_t) (2 * M) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, stream));
+     CUDA_CHECK(cudaStreamSynchronize(stream));
+@@ -921,9 +959,17 @@
+         maps_dev.ptr, x_sorted.ptr, (int) K, (int) M);
+     CUDA_CHECK(cudaGetLastError());
+ 
++    if (!tiles.empty()) {
++        const size_t size = qwen4_workspace((int) K, (int) tiles.size());
++        ggml_cuda_pool_alloc<char> workspace(ctx.pool(), size + 256);
++        CUDA_CHECK(qwen4_prefill(tile_buf.ptr, (int) tiles.size(), (int) K, (int) N, w->data,
++                                 pre->data, post->data, s16->data, x_sorted.ptr, y_sorted.ptr,
++                                 trellis_align256(workspace.ptr), stream));
++    }
++
+     for (int64_t e = 0; e < E; ++e) {
+         const int32_t cnt = counts[(size_t) e];
+-        if (cnt == 0) {
++        if (cnt == 0 || (!tiles.empty() && cnt <= 64)) {
+             continue;
+         }
+         const int64_t off = offsets[(size_t) e];
+--- a/ggml/src/ggml-cuda/libtrellis/src/gemv.cu
++++ b/ggml/src/ggml-cuda/libtrellis/src/gemv.cu
+@@ -22,6 +22,7 @@
+ #include <cstdio>
+ 
+ #include "common.cuh"
++#include "qwen4-prefill.cuh"
+ 
+ namespace {
+ 
+@@ -114,7 +115,8 @@
+ 
+ // one CTA's work: column block cb (8 output tiles) over split `split` of the inputs
+ // SINGLE: one live row (rows == 1); only its activations are staged
+-template <int K, int RM, int D, bool SINGLE>
++// SERIAL: many independent MoE tiles fill the device. Keep the original split order in registers.
++template <int K, int RM, int D, bool SINGLE, bool SERIAL = false>
+ __device__ __forceinline__ void gemv_body(const Args& a, int cb, int split) {
+     constexpr int WORDS = 8 * K, CODE_W = W4 * C4 * WORDS;
+     constexpr int STAGE = stage_words<K, RM, SINGLE>(), S = Occ<K, RM, SINGLE>::S;
+@@ -123,7 +125,7 @@
+     __shared__ int last;
+     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, q = lane & 3;
+     const int R = (a.rows + 7) / 8;
+-    const int i0 = split * a.kb, nk = min(a.kt - i0, a.kb), nch = nk / C4;
++    const int i0 = SERIAL ? 0 : split * a.kb, nk = SERIAL ? a.kt : min(a.kt - i0, a.kb), nch = nk / C4;
+     const int j0 = cb * W4, j = j0 + warp;
+     const bool active = j < a.nt;
+     // this thread's 16-byte copies per chunk: code units (each warp's 8 tiles are 2 WORDS units), activation units
+@@ -175,6 +177,8 @@
+     }
+     const tq::Plan<K> plan(lane);
+     float acc[RM][4];
++    float total[4] = {};
++    int next_split = a.kb / C4;
+ #pragma unroll
+     for (int r = 0; r < RM; ++r)
+ #pragma unroll
+@@ -225,7 +229,22 @@
+                     acc[r][2] = fmaf(fmaf(-1528.f, x2.x, g[r][2]), s2.x, acc[r][2]);
+                     acc[r][3] = fmaf(fmaf(-1528.f, x2.y, g[r][3]), s2.y, acc[r][3]);
+                 }
++            if constexpr (SERIAL) {
++                static_assert(RM == 1);
++                if (c + 1 == next_split || c + 1 == nch) {
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        total[j] += acc[0][j];
++                        acc[0][j] = 0.f;
++                    }
++                    next_split += a.kb / C4;
++                }
++            }
+         }
++    }
++    if constexpr (SERIAL) {
++#pragma unroll
++        for (int j = 0; j < 4; ++j) acc[0][j] = total[j];
+     }
+     tq::cp_wait<0>();
+     // d0, d1: output 16 j + g, tokens 2q, 2q + 1 of the group; d2, d3: output 16 j + g + 8
+@@ -1354,3 +1373,115 @@
+                                       out, out_type, post_d, post_d_stride, flags, ws, ws_bytes, stream);
+ }
+ }
++
++// Group independent small expert products across a prompt batch.
++namespace {
++
++template <int B, int Threads>
++__global__ void prepare_tiles(const qwen4_tile * tiles, const float * x, const __half * pre, const __half * s16,
++                              float scale, __half * xf, float * xs) {
++    const int i = blockIdx.y;
++    const qwen4_tile t = tiles[i];
++    if (blockIdx.x >= (unsigned) t.rows) return;
++    __shared__ float temp[B / 32][33];
++    tq::rht_row_stages<B, Threads>(x + (t.first + blockIdx.x) * B, nullptr, pre + t.expert * B, 0, temp);
++    const int lane = threadIdx.x % 32;
++    for (int w = threadIdx.x / 32; w < B / 128; w += Threads / 32) {
++        float v[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) v[j] = temp[4 * w + j][lane] * scale;
++        prep_block<float>(v, blockIdx.x, w, 1, nullptr, 0, s16 + t.expert * (B / 16),
++                          xf + i * B * 8, xs + i * (B / 8));
++    }
++}
++
++template <int B, int Threads>
++__global__ void finish_tiles(const qwen4_tile * tiles, float * y, const __half * post, float scale) {
++    const qwen4_tile t = tiles[blockIdx.y];
++    if (blockIdx.x >= (unsigned) t.rows) return;
++    float * row = y + (t.first + blockIdx.x) * B;
++    __shared__ float temp[B / 32][33];
++    tq::rht_row_stages<B, Threads>(row, nullptr, (const float *) nullptr, 0, temp);
++    for (int k = threadIdx.x; k < B; k += Threads) {
++        row[k] = temp[k / 32][k % 32] * scale * __half2float(post[t.expert * B + k]);
++    }
++}
++
++struct split_plan {
++    int kb[8];
++};
++
++__global__ void __launch_bounds__(256) tile_product(const qwen4_tile * tiles, Args a, split_plan plan) {
++    const int i = blockIdx.z;
++    const qwen4_tile t = tiles[i];
++    a.kb = plan.kb[(t.expert_rows - 1) / 8];
++    a.splits = 1;
++    a.rows = t.rows;
++    a.xf += i * a.kt * 64;
++    a.xs += i * a.kt * 2;
++    a.codes += t.off16 * 4;
++    a.out = static_cast<float *>(a.out) + t.first * a.out_stride;
++    switch (t.bits) {
++        case 1: gemv_body<1, 1, 1, false, true>(a, blockIdx.x, 0); break;
++        case 2: gemv_body<2, 1, 1, false, true>(a, blockIdx.x, 0); break;
++        case 3: gemv_body<3, 1, 1, false, true>(a, blockIdx.x, 0); break;
++        case 4: gemv_body<4, 1, 1, false, true>(a, blockIdx.x, 0); break;
++        case 5: gemv_body<5, 1, 1, false, true>(a, blockIdx.x, 0); break;
++        case 6: gemv_body<6, 1, 1, false, true>(a, blockIdx.x, 0); break;
++    }
++}
++
++constexpr int tile_smem() {
++    int bytes = 0;
++    for (int b : {Occ<1, 1, false>::SMEM, Occ<2, 1, false>::SMEM, Occ<3, 1, false>::SMEM,
++                  Occ<4, 1, false>::SMEM, Occ<5, 1, false>::SMEM, Occ<6, 1, false>::SMEM}) {
++        if (b > bytes) bytes = b;
++    }
++    return bytes;
++}
++
++} // namespace
++
++size_t qwen4_workspace(int k, int tiles) {
++    // Eight fp16 rows and two floats per 128 inputs per row.
++    return (size_t) tiles * (k * 16 + k / 2);
++}
++
++cudaError_t qwen4_prefill(const qwen4_tile * tiles, int count, int k, int n, const void * codes,
++                          const void * pre, const void * post, const void * s16, const float * x, float * y,
++                          char * ws, cudaStream_t stream) {
++    __half * xf = reinterpret_cast<__half *>(ws);
++    float * xs = reinterpret_cast<float *>(xf + count * k * 8);
++    Args a{};
++    a.kt = k / 16;
++    a.nt = n / 16;
++    a.sk = 1;
++    a.sn = a.kt;
++    a.codes = static_cast<const uint32_t *>(codes);
++    a.xf = reinterpret_cast<const uint32_t *>(xf);
++    a.xs = xs;
++    a.mult = TQ_INT8_MULT;
++    a.out_type = TQ_F32;
++    a.out_stride = n;
++    a.out = y;
++    split_plan plan{};
++    for (int i = 0; i < 8; ++i) plan.kb[i] = split_kb(a.kt, a.nt, 1 + 8 * i);
++    const dim3 rows(8, count);
++    // Padding in a partial tile is read by the MMA instructions.
++    cudaError_t err = cudaMemsetAsync(ws, 0, qwen4_workspace(k, count), stream);
++    if (err != cudaSuccess) return err;
++    const float in = (float) std::pow((double) k, -0.5);
++    const float out = (float) std::pow((double) n, -0.5);
++    const auto * p = static_cast<const __half *>(pre);
++    const auto * s = static_cast<const __half *>(s16);
++    const auto * q = static_cast<const __half *>(post);
++    if (k == 512) prepare_tiles<512, 256><<<rows, 256, 0, stream>>>(tiles, x, p, s, in, xf, xs);
++    else prepare_tiles<2048, 1024><<<rows, 1024, 0, stream>>>(tiles, x, p, s, in, xf, xs);
++    if ((err = cudaGetLastError()) != cudaSuccess) return err;
++    static_assert(tile_smem() <= 49152);
++    tile_product<<<dim3(n / 128, 1, count), 256, tile_smem(), stream>>>(tiles, a, plan);
++    if ((err = cudaGetLastError()) != cudaSuccess) return err;
++    if (n == 512) finish_tiles<512, 256><<<rows, 256, 0, stream>>>(tiles, y, q, out);
++    else finish_tiles<2048, 1024><<<rows, 1024, 0, stream>>>(tiles, y, q, out);
++    return cudaGetLastError();
++}

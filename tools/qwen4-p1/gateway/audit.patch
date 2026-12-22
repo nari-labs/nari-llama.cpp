@@ -1,0 +1,135 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -13,6 +13,10 @@
+ #include "server-slot-sched.h"
+ #include "server-stream.h"
+ #include "p1-gateway.h"
++#include <cerrno>
++#include <charconv>
++#include <sys/stat.h>
++#include <unistd.h>
+ 
+ #include "build-info.h"
+ #include "common.h"
+@@ -289,6 +293,48 @@
+     return rows > 1 && pos_min == rows - 1 && pos_max == pos_min;
+ }
+ 
++// Off by default. Only the local benchmark harness can supply an inherited
++// write pipe. No file names or request parameters can enable recording.
++static int p1_audit_fd() {
++    static const int fd = [] {
++        const char * value = std::getenv("NARI_P1_AUDIT_FD");
++        if (!value) {
++            return -1;
++        }
++        int n = 0;
++        const char * end = value + std::strlen(value);
++        const auto parsed = std::from_chars(value, end, n);
++        struct stat st{};
++        if (parsed.ec != std::errc{} || parsed.ptr != end || n < 3 || fstat(n, &st) || !S_ISFIFO(st.st_mode)) {
++            throw std::runtime_error("Expected an inherited token audit pipe");
++        }
++        return n;
++    }();
++    return fd;
++}
++
++static void p1_capture_tokens(const json & meta, const llama_tokens & ids) {
++    static_assert(sizeof(llama_token) == 4, "Expected 32-bit tokens");
++    static std::mutex lock;
++    const auto header = meta.dump() + "\n";
++    auto send_frame = [](const char * data, size_t bytes) {
++        while (bytes) {
++            const ssize_t count = write(p1_audit_fd(), data, bytes);
++            if (count < 0 && errno == EINTR) {
++                continue;
++            }
++            if (count <= 0) {
++                throw std::runtime_error("Token audit pipe failed");
++            }
++            data += count;
++            bytes -= count;
++        }
++    };
++    std::lock_guard<std::mutex> guard(lock);
++    send_frame(header.data(), header.size());
++    send_frame(reinterpret_cast<const char *>(ids.data()), ids.size() * sizeof(llama_token));
++}
++
+ struct server_slot {
+     int id;
+ 
+@@ -360,6 +406,7 @@
+     common_chat_input generated;
+     std::string  debug_generated_text;
+     llama_tokens generated_tokens;
++    llama_tokens captured_tokens;
+     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
+ 
+     std::vector<completion_token_output> generated_token_probs;
+@@ -482,6 +529,7 @@
+             spec_ckpt.clear();
+         }
+         generated_tokens.clear();
++        captured_tokens.clear();
+         generated_token_probs.clear();
+         json_schema = json();
+ 
+@@ -2207,6 +2255,9 @@
+         // remember which tokens were sampled - used for repetition penalties during sampling
+         const std::string token_str = result.text_to_send;
+         slot.sampled = result.tok;
++        if (p1_audit_fd() >= 0) {
++            slot.captured_tokens.push_back(result.tok);
++        }
+ 
+         slot.generated.append(token_str, result.tok);
+         if (slot.task->params.return_tokens) {
+@@ -2470,6 +2521,15 @@
+     }
+ 
+     void send_final_response(server_slot & slot) {
++        if (p1_audit_fd() >= 0) {
++            const char * finish = slot.stop == STOP_TYPE_LIMIT ? "length" :
++                (slot.stop == STOP_TYPE_EOS || slot.stop == STOP_TYPE_WORD ? "stop" : "unknown");
++            p1_capture_tokens({
++                {"event", "final"}, {"id", slot.task->id}, {"completed_slot", slot.id}, {"count", slot.captured_tokens.size()},
++                {"prompt_tokens", slot.task->n_tokens()}, {"cached_tokens", slot.stats.n_prompt_cached},
++                {"completion_tokens", slot.stats.n_gen}, {"finish", finish}, {"truncated", slot.truncated},
++            }, slot.captured_tokens);
++        }
+         auto res = std::make_unique<server_task_result_cmpl_final>();
+ 
+         res->id      = slot.task->id;
+@@ -5597,6 +5657,30 @@
+                     data);
+ 
+             task.apply_chat_session(chat_session);
++            if (p1_audit_fd() >= 0) {
++                if (inputs.size() != 1 || task.params.n_cmpl != 1) {
++                    throw std::invalid_argument("Token capture requires one completion");
++                }
++                json headers = json::object();
++                for (const auto & [name, value] : req.headers) {
++                    std::string key = name;
++                    std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return std::tolower(c); });
++                    if (key == "x-baseline-request-id" || key == "x-baseline-body-sha256" || key == "x-baseline-kind" ||
++                        key == "x-baseline-benchmark" || key == "x-baseline-task" || key == "x-baseline-trial") {
++                        headers[key] = value;
++                    }
++                }
++                llama_tokens ids(task.tokens.size());
++                for (size_t j = 0; j < ids.size(); ++j) {
++                    ids[j] = task.tokens[j];
++                }
++                json sampling = task.params.to_json(true);
++                sampling.erase("generation_prompt");
++                p1_capture_tokens({
++                    {"event", "input"}, {"id", task.id}, {"requested_slot", slot_id}, {"count", ids.size()},
++                    {"headers", headers}, {"sampling", sampling}, {"media", files.size()},
++                }, ids);
++            }
+ 
+             task.p1_session = tag;
+             task.id_slot = slot_id;

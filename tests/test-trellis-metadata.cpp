@@ -276,8 +276,21 @@ int main() {
     }
     {
         fixture f(false, true);
-        check_load("coded expert weights must be rejected", f,
-                "blk.0.ffn_gate_exps.weight is coded, but only linear weights and the token embedding can be");
+        check_load("coded experts without scales must be rejected", f,
+                "tensor 'blk.0.ffn_gate_exps.trellis_s16' not found");
+    }
+    {
+        fixture f(false, true);
+        constexpr int64_t k = fixture::n_embd, e = fixture::n_expert;
+        const int32_t desc[] = {0, 0, 1, 0, 0, 1, 1, (int32_t) k};
+        for (const char * name : {"ffn_gate_exps", "ffn_down_exps", "ffn_up_exps"}) {
+            const auto base = std::string("blk.0.") + name;
+            f.add(base + ".trellis_s16",  GGML_TYPE_F16, {k / 16, e});
+            f.add(base + ".trellis_pre",  GGML_TYPE_F16, {k, e});
+            f.add(base + ".trellis_post", GGML_TYPE_F32, {k, e});
+            gguf_set_arr_data(f.meta, ("trellis.desc." + base).c_str(), GGUF_TYPE_INT32, desc, 8);
+        }
+        check_load("coded experts with per-expert scales must load", f, nullptr);
     }
 
     {

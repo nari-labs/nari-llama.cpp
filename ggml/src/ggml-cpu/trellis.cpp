@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 // trellis fork: rows of a coded embedding (ggml_trellis_get_rows); each value has its own 16-bit window, so a row decodes without its 16-row group
 static inline int ggml_trellis_value(const uint32_t * tile, int k, int p) {
@@ -450,6 +451,183 @@ void ggml_compute_forward_trellis(const ggml_compute_params * params, ggml_tenso
         for (int64_t t = ith; t < T; t += nth) {
             const float * v = yb + t * N;
             float * o = y + t * N;
+            for (int64_t i = 0; i < N; ++i) {
+                o[i] = v[gout[i]];
+            }
+        }
+    }
+}
+
+static int64_t ggml_trellis_id_work_floats(const ggml_tensor * dst, int n_tasks) {
+    const int64_t K = dst->src[0]->ne[0], N = dst->src[0]->ne[1];
+    const int64_t M = dst->src[2]->ne[0] * dst->src[2]->ne[1];
+    return ggml_trellis_pad(K * M) + (dst->src[7] != nullptr ? ggml_trellis_pad(N * M) : 0) +
+           (int64_t) n_tasks * ggml_trellis_scratch((const int32_t *) dst->op_params, K, N);
+}
+
+size_t ggml_compute_forward_trellis_id_work_size(const ggml_tensor * dst, int n_tasks) {
+    return (size_t) ggml_trellis_id_work_floats(dst, n_tasks) * sizeof(float);
+}
+
+void ggml_compute_forward_trellis_id(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * w    = dst->src[0];
+    const ggml_tensor * x    = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    const ggml_tensor * s16  = dst->src[3];
+    const ggml_tensor * pre  = dst->src[4];
+    const ggml_tensor * post = dst->src[5];
+    const ggml_tensor * pin  = dst->src[6];
+    const ggml_tensor * pout = dst->src[7];
+    const int32_t * d = (const int32_t *) dst->op_params;
+    const int rows_kind = d[0], rows_block = d[1], rows_shards = d[2];
+    const int cols_kind = d[3], cols_block = d[4], cols_shards = d[5], nparts = d[6];
+    const int32_t * parts = nparts > 0 ? d + 7 : nullptr;
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float));
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst));
+
+    const int ith = params->ith, nth = params->nth;
+    const int k = (int) w->type - (int) GGML_TYPE_TRL1 + 1;
+    const int64_t K = w->ne[0], N = w->ne[1], E = w->ne[2], kt = K / 16, NJ = N / 16;
+    const int64_t ne11 = x->ne[1];
+    const int64_t n_used = ids->ne[0], T = ids->ne[1], M = n_used * T;
+    GGML_ASSERT(ggml_trellis_desc_supported(K, N, d, 7 + nparts));
+
+    GGML_ASSERT(params->wsize >= (size_t) ggml_trellis_id_work_floats(dst, nth) * sizeof(float));
+    const int64_t scratch = ggml_trellis_scratch(d, K, N);
+    float * xr = (float *) params->wdata;
+    float * yb = pout ? xr + ggml_trellis_pad(K * M) : (float *) dst->data;
+    float * sc = xr + ggml_trellis_pad(K * M) + (pout ? ggml_trellis_pad(N * M) : 0) + ith * scratch;
+
+    auto id_of = [&](int64_t t, int64_t u) -> int32_t {
+        const int32_t e = *(const int32_t *) ((const char *) ids->data + t * ids->nb[1] + u * ids->nb[0]);
+        GGML_ASSERT(e >= 0 && e < E);
+        return e;
+    };
+
+    // 1. rotated inputs per (t, u) pair using its expert side
+    {
+        const int64_t seg = cols_kind == 2 ? K / cols_shards : cols_kind == 1 ? cols_block : K;
+        const int64_t nseg = K / seg;
+        for (int64_t it = ith; it < M * nseg; it += nth) {
+            const int64_t m = it / nseg, j0 = (it % nseg) * seg;
+            const int64_t t = m / n_used, u = m % n_used;
+            const int32_t e = id_of(t, u);
+            const int64_t i1 = u % ne11;
+            const float * xc = (const float *) ((const char *) x->data + i1 * x->nb[1] + t * x->nb[2]);
+            const ggml_fp16_t * s = (const ggml_fp16_t *) ((const char *) s16->data + e * s16->nb[1]);
+            const float * a = (const float *) ((const char *) pre->data + e * pre->nb[1]);
+            const int32_t * gin = pin ? (const int32_t *) ((const char *) pin->data + e * pin->nb[1]) : nullptr;
+            float * v = xr + m * K;
+            for (int64_t j = j0; j < j0 + seg; ++j) {
+                v[j] = (gin ? xc[gin[j]] : xc[j]) * a[j];
+            }
+            if (cols_kind == 1) {
+                ggml_trellis_rht(v + j0, seg, cols_block);
+            } else if (cols_kind == 2) {
+                const bool ok = ggml_trellis_hadfull_slice(v, K, nullptr, 0, cols_shards, (int) (j0 / seg), false,
+                                                           nullptr, nullptr, sc);
+                GGML_ASSERT(ok);
+            }
+            for (int64_t j = j0; j < j0 + seg; ++j) {
+                v[j] *= GGML_CPU_FP16_TO_FP32(s[j / 16]);
+            }
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    // 2. product grouped by active expert, decoding each active expert tile row once
+    {
+        std::vector<int64_t> counts((size_t) E, 0);
+        for (int64_t m = 0; m < M; ++m) {
+            counts[(size_t) id_of(m / n_used, m % n_used)]++;
+        }
+        std::vector<int32_t> active;
+        std::vector<int64_t> offsets((size_t) E + 1, 0);
+        active.reserve((size_t) std::min<int64_t>(E, M));
+        for (int64_t e = 0; e < E; ++e) {
+            offsets[(size_t) e + 1] = offsets[(size_t) e] + counts[(size_t) e];
+            if (counts[(size_t) e] > 0) {
+                active.push_back((int32_t) e);
+            }
+        }
+        std::vector<int64_t> cursor(offsets.begin(), offsets.end());
+        std::vector<int64_t> members((size_t) M);
+        for (int64_t m = 0; m < M; ++m) {
+            const int32_t e = id_of(m / n_used, m % n_used);
+            members[(size_t) cursor[(size_t) e]++] = m;
+        }
+
+        const int64_t total_jobs = (int64_t) active.size() * NJ;
+        const int64_t job0 = total_jobs * ith / nth;
+        const int64_t job1 = total_jobs * (ith + 1) / nth;
+        for (int64_t job = job0; job < job1; ++job) {
+            const int32_t e = active[(size_t) (job / NJ)];
+            const int64_t J = job % NJ;
+            const uint32_t * codes = (const uint32_t *) ((const char *) w->data + e * w->nb[2]);
+            ggml_trellis_decode_tile_row(codes + J * kt * 8 * k, k, kt, sc);
+            const int64_t m0 = offsets[(size_t) e];
+            const int64_t cnt = counts[(size_t) e];
+            for (int64_t off = 0; off < cnt; off += GGML_TRELLIS_CT) {
+                const int nc = (int) std::min<int64_t>(GGML_TRELLIS_CT, cnt - off);
+                const float * xs[GGML_TRELLIS_CT];
+                float * ys[GGML_TRELLIS_CT];
+                for (int c = 0; c < nc; ++c) {
+                    const int64_t m = members[(size_t) (m0 + off + c)];
+                    xs[c] = xr + m * K;
+                    ys[c] = yb + m * N + 16 * J;
+                }
+                switch (nc) {
+                    case 1: ggml_trellis_tile_mm<1>(sc, K, xs, ys); break;
+                    case 2: ggml_trellis_tile_mm<2>(sc, K, xs, ys); break;
+                    case 3: ggml_trellis_tile_mm<3>(sc, K, xs, ys); break;
+#if GGML_TRELLIS_CT > 4
+                    case 4: ggml_trellis_tile_mm<4>(sc, K, xs, ys); break;
+                    case 5: ggml_trellis_tile_mm<5>(sc, K, xs, ys); break;
+                    case 6: ggml_trellis_tile_mm<6>(sc, K, xs, ys); break;
+                    case 7: ggml_trellis_tile_mm<7>(sc, K, xs, ys); break;
+#endif
+                    default: ggml_trellis_tile_mm<GGML_TRELLIS_CT>(sc, K, xs, ys); break;
+                }
+            }
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    // 3. output side and post per (t, u) pair
+    {
+        const int64_t seg = rows_kind == 2 ? N / rows_shards : rows_kind == 1 ? rows_block : N;
+        const int64_t nseg = N / seg;
+        for (int64_t it = ith; it < M * nseg; it += nth) {
+            const int64_t m = it / nseg, i0 = (it % nseg) * seg;
+            const int32_t e = id_of(m / n_used, m % n_used);
+            const float * b = (const float *) ((const char *) post->data + e * post->nb[1]);
+            float * v = yb + m * N;
+            if (rows_kind == 2) {
+                const bool ok = ggml_trellis_hadfull_slice(v, N, parts, nparts, rows_shards, (int) (i0 / seg), true,
+                                                           nullptr, b, sc);
+                GGML_ASSERT(ok);
+                continue;
+            }
+            if (rows_kind == 1) {
+                ggml_trellis_rht(v + i0, seg, rows_block);
+            }
+            for (int64_t i = i0; i < i0 + seg; ++i) {
+                v[i] *= b[i];
+            }
+        }
+    }
+
+    // 4. output gather per (t, u) pair
+    if (pout) {
+        ggml_barrier(params->threadpool);
+        float * y = (float *) dst->data;
+        for (int64_t m = ith; m < M; m += nth) {
+            const int32_t e = id_of(m / n_used, m % n_used);
+            const int32_t * gout = (const int32_t *) ((const char *) pout->data + e * pout->nb[1]);
+            const float * v = yb + m * N;
+            float * o = y + m * N;
             for (int64_t i = 0; i < N; ++i) {
                 o[i] = v[gout[i]];
             }

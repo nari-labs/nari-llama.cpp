@@ -398,6 +398,7 @@ static void ggml_backend_cpu_device_get_props(ggml_backend_dev_t dev, struct ggm
         /* .buffer_from_host_ptr  = */ true,
         /* .events                = */ false,
         /* .mmap_support          = */ true,
+        /* .fast_async_host_input = */ false,
     };
 }
 
@@ -440,7 +441,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     }
 
     // trellis fork: the trellis types have no to_float, from_float or vec_dot, so only the trellis ops read them
-    if (op->op != GGML_OP_TRELLIS && op->op != GGML_OP_TRELLIS_GET_ROWS) {
+    if (op->op != GGML_OP_TRELLIS && op->op != GGML_OP_TRELLIS_GET_ROWS && op->op != GGML_OP_TRELLIS_ID) {
         if (ggml_is_trellis_type(op->type)) {
             return false;
         }
@@ -452,6 +453,13 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     }
 
     switch (op->op) {
+        case GGML_OP_FLASH_ATTN_EXT:
+            // Q is read as F32 (a BF16 Q is not supported yet)
+            return op->src[0]->type == GGML_TYPE_F32 && (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op));
+        case GGML_OP_CUSTOM: {
+            const char * id = ggml_internal_op_id(op);
+            return id == NULL || ggml_cpu_internal_op_supported(id);
+        }
         case GGML_OP_CPY:
         case GGML_OP_SET_ROWS:
             return
@@ -464,19 +472,26 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
         case GGML_OP_TRELLIS:
         case GGML_OP_TRELLIS_GET_ROWS:
+        case GGML_OP_TRELLIS_ID:
             {
                 // trellis fork: src1 is x (F32) or ids (I32); an embedding's row side must be unrotated
                 const bool rows = op->op == GGML_OP_TRELLIS_GET_ROWS;
+                const bool id   = op->op == GGML_OP_TRELLIS_ID;
                 const int32_t * desc = (const int32_t *) op->op_params;
                 const bool src1_ok = rows ? src1->type == GGML_TYPE_I32 && desc[0] == 0 :
                                             src1->type == GGML_TYPE_F32 && src1->nb[0] == sizeof(float);
-                if (!ggml_is_trellis_type(src0->type) || !src1_ok || desc[6] < 0 || desc[6] > GGML_TRELLIS_MAX_PARTS ||
+                const bool src2_ok = !id || (op->src[2] != nullptr && op->src[2]->type == GGML_TYPE_I32 && op->src[2]->nb[0] == sizeof(int32_t));
+                if (!ggml_is_trellis_type(src0->type) || !src1_ok || !src2_ok || desc[6] < 0 || desc[6] > GGML_TRELLIS_MAX_PARTS ||
                     !ggml_trellis_desc_supported(src0->ne[0], src0->ne[1], desc, 7 + desc[6])) {
                     return false;
                 }
-                // the CPU op reads the weight and its sides (src 0, 2-4) and the linear's gathers in place, so they must be in host memory
-                for (int i = 0; i < (rows ? 5 : 7); i++) {
-                    if (i != 1 && op->src[i] && op->src[i]->buffer && !ggml_backend_buft_is_host(op->src[i]->buffer->buft)) {
+                if (id && (op->src[4]->type != GGML_TYPE_F32 || op->src[5]->type != GGML_TYPE_F32 || op->src[8] != nullptr)) {
+                    return false;
+                }
+                // the CPU op reads the weight, sides and gathers in place, so they must be in host memory
+                const int n_src = rows ? 5 : id ? 8 : 7;
+                for (int i = 0; i < n_src; i++) {
+                    if (i != 1 && (!id || i != 2) && op->src[i] && op->src[i]->buffer && !ggml_backend_buft_is_host(op->src[i]->buffer->buft)) {
                         return false;
                     }
                 }
@@ -484,14 +499,19 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             }
         case GGML_OP_MUL_MAT:
             if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
-                src0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) {
-                return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16;
+                src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) {
+                // the hinted matmul is an FWHT of src1 for every src0 type, which reads F32 or F16 only;
+                // with use_ref it takes the general path instead, so src1 has to pass the check below too
+                return false;
             }
-            // F16 or BF16 in src1 is widened into the F32 work buffer
-            return src1->type == GGML_TYPE_F32 ||
+            // F16 in src1 is widened into the F32 work buffer, BF16 is widened or converted to vec_dot_type
+            return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type ||
-                   ((src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16) &&
-                    ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
+                   (src1->type == GGML_TYPE_F16 && ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
+        case GGML_OP_MUL_MAT_ID:
+            // src1 is converted to vec_dot_type from F32 or BF16 only
+            return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
+                   src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
         case GGML_OP_SOFT_MAX_BACK: {
             if (op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32) {
                 return false;
@@ -511,9 +531,86 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                     ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && src0->ne[2] == src1->ne[2] && src0->ne[3] == src1->ne[3])) &&
                 src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
         case GGML_OP_CONV_2D:
-            return ggml_is_contiguous(op->src[0]);
+            return ggml_is_contiguous(op->src[0]) &&
+                   (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) && src1->type == GGML_TYPE_F32;
+        case GGML_OP_CONV_TRANSPOSE_1D:
+        case GGML_OP_CONV_TRANSPOSE_2D:
+        case GGML_OP_CONV_2D_DW:
+        case GGML_OP_CONV_3D:
+            // the kernel is F32 or F16, the input is read as F32
+            return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) && src1->type == GGML_TYPE_F32;
+        case GGML_OP_IM2COL:
+            // the result type picks the kernel, and only the F16 one reads an F16 input
+            return (op->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) ||
+                   (op->type == GGML_TYPE_F16 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16));
+        case GGML_OP_IM2COL_3D:
+            return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && src1->type == GGML_TYPE_F32;
         case GGML_OP_SSM_SCAN:
+            // every input except ids is read as F32
+            for (int i = 0; i < 6; ++i) {
+                if (op->src[i]->type != GGML_TYPE_F32) {
+                    return false;
+                }
+            }
             return ggml_get_op_params_i32(op, 0) == 1 || op->src[3]->ne[0] == 1;
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+            // a BF16 src1 only with a BF16 src0 and result (no F32 + BF16 kernel yet, e.g. for a residual add)
+            return src1->type != GGML_TYPE_BF16 || (src0->type == GGML_TYPE_BF16 && op->type == GGML_TYPE_BF16);
+        case GGML_OP_RMS_NORM:
+            return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && op->type == src0->type;
+        case GGML_OP_SOFT_MAX:
+        case GGML_OP_ARGSORT:
+        case GGML_OP_TOP_K:
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_MEAN:
+        case GGML_OP_ARGMAX:
+        case GGML_OP_REPEAT_BACK:
+        case GGML_OP_NORM:
+        case GGML_OP_GROUP_NORM:
+        case GGML_OP_L2_NORM:
+        case GGML_OP_PAD:
+        case GGML_OP_ROLL:
+        case GGML_OP_TIMESTEP_EMBEDDING:
+        case GGML_OP_ADD_REL_POS:
+            // the kernels take an F32 src0 only
+            return src0->type == GGML_TYPE_F32;
+        case GGML_OP_ADD_ID:
+            return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32;
+        case GGML_OP_SET:
+            return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_I32) && src1->type == src0->type;
+        case GGML_OP_COUNT_EQUAL:
+            return src0->type == GGML_TYPE_I32 && src1->type == GGML_TYPE_I32;
+        case GGML_OP_SILU_BACK:
+        case GGML_OP_SIGMOID_BACK:
+            return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16) && src1->type == src0->type;
+        case GGML_OP_POOL_1D:
+        case GGML_OP_POOL_2D:
+            return src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16;
+        case GGML_OP_POOL_2D_BACK:
+            // the gradient is read as F32, the forward input only by MAX (as F32)
+            return src0->type == GGML_TYPE_F32 && (src1->type == GGML_TYPE_F32 || ggml_get_op_params_i32(op, 0) == GGML_OP_POOL_AVG);
+        case GGML_OP_GET_REL_POS:
+            // the result is F16, the values are copied without conversion
+            return src0->type == GGML_TYPE_F16;
+        case GGML_OP_RWKV_WKV6:
+        case GGML_OP_GATED_LINEAR_ATTN:
+        case GGML_OP_RWKV_WKV7:
+        case GGML_OP_RMS_NORM_BACK:
+        case GGML_OP_SSM_CONV:
+        case GGML_OP_CROSS_ENTROPY_LOSS:
+        case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
+        case GGML_OP_OPT_STEP_ADAMW:
+        case GGML_OP_OPT_STEP_SGD:
+            // the kernels read every input as F32
+            for (int i = 0; i < GGML_MAX_SRC && op->src[i]; ++i) {
+                if (op->src[i]->type != GGML_TYPE_F32) {
+                    return false;
+                }
+            }
+            return true;
         default:
             return true;
     }
@@ -719,6 +816,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_threadpool_free") == 0) {
         return (void *)ggml_threadpool_free;
+    }
+    if (strcmp(name, "ggml_threadpool_pause") == 0) {
+        return (void *)ggml_threadpool_pause;
     }
     if (strcmp(name, "ggml_backend_cpu_set_threadpool") == 0) {
         return (void *)ggml_backend_cpu_set_threadpool;

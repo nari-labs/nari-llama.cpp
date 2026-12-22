@@ -136,7 +136,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--dspark", action="store_true",
-        help="Export only the DeepSeek-V4 or Mistral Large 4 DSpark draft tensors as a separate GGUF.",
+        help="Export only the DeepSeek-V4, Mistral Large 4 or Inkling 2 DSpark draft tensors as a separate GGUF.",
     )
     parser.add_argument(
         "--mistral-format", action="store_true",
@@ -289,8 +289,11 @@ def main() -> None:
                     sys.exit(1)
                 from conversion.mistral4 import MistralLarge4DSparkModel
                 model_class = MistralLarge4DSparkModel
+            elif model_architecture in ("Inkling2ForConditionalGeneration", "Inkling2ForCausalLM", "Inkling2LoopForConditionalGeneration", "Inkling2LoopForCausalLM"):
+                from conversion.inkling2 import Inkling2DSparkModel
+                model_class = Inkling2DSparkModel
             elif model_architecture not in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM"):
-                logger.error("--dspark is only supported for DeepseekV4ForCausalLM, DeepseekV41ForCausalLM and Mistral Large 4")
+                logger.error("--dspark is only supported for DeepseekV4ForCausalLM, DeepseekV41ForCausalLM, Mistral Large 4 and Inkling 2")
                 sys.exit(1)
             elif model_architecture == "DeepseekV41ForCausalLM":
                 from conversion.deepseek41 import DeepseekV41DSparkModel
@@ -309,17 +312,22 @@ def main() -> None:
                 model_class.mtp_only = True
 
         # trellis fork: a native trellis export (quantization_config.quant_method native_trellis) keeps its codes;
-        # only the dense Qwen3.5 text conversion knows how to write them
+        # supported for Qwen3.5 dense and Qwen4Exp / Qwen4Moe text conversions
         if model_type == ModelType.TEXT and (hparams.get("quantization_config") or {}).get("quant_method") == "native_trellis":
             from conversion.qwen import Qwen3_5TextModel
-            from conversion.trellis import TrellisQwen35Model
-            if model_class is not Qwen3_5TextModel:
-                logger.error(f"native_trellis exports are supported only for Qwen3.5 dense text models, not {hparams.get('architectures')}")
+            from conversion.qwen4exp import Qwen4ExpTextModel
+            from conversion.trellis import TrellisQwen35Model, TrellisQwen4ExpModel
+            trellis_map = {
+                Qwen3_5TextModel: TrellisQwen35Model,
+                Qwen4ExpTextModel: TrellisQwen4ExpModel,
+            }
+            if model_class not in trellis_map:
+                logger.error(f"native_trellis exports are supported only for Qwen3.5 and Qwen4 text models, not {hparams.get('architectures')}")
                 sys.exit(1)
             if args.mtp:
                 logger.error("--mtp is not supported for native_trellis exports, they carry no MTP block")
                 sys.exit(1)
-            model_class = TrellisQwen35Model
+            model_class = trellis_map[model_class]
 
         model_instance = model_class(dir_model, output_type, fname_out,
                                      is_big_endian=args.bigendian, use_temp_file=args.use_temp_file,

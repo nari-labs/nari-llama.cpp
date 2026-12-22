@@ -14,10 +14,9 @@ here = Path(__file__).resolve().parent
 repo = Path(os.environ.get("NARIQ_SOURCE_REPO", here.parent))
 tag = (here / "TAG").read_text().strip()
 # provenance.py hashes these; a build without Git metadata is checked against them.
-SOURCE_DIRS = ("app", "cmake", "common", "conversion", "ggml", "gguf-py/gguf", "include", "scripts", "src", "tools", "vendor",
+SOURCE_DIRS = ("app", "cmake", "common", "conversion", "ggml", "gguf-py/gguf", "include", "scripts", "src", "tools", "ui", "vendor",
                "nariq")
 ROOT_FILES = ("CMakeLists.txt", "convert_hf_to_gguf.py", "LICENSE")
-GENERATED = ("tools/ui/dist/",)  # prepare_ui.py's output, checked against ui.json's sha256 at build time
 # Paths that enter neither build: the Linux and Windows archives may come from revisions that differ only here.
 # CI workflow files and the package smoke check do not change the sources either build compiles.
 NON_BUILD = re.compile(r"\.gitignore|\.dockerignore|.*\.md|\.github/workflows/.*|nariq/(run\.sh|run\.ps1|Dockerfile|Dockerfile\.dockerignore"
@@ -47,7 +46,9 @@ def verify_sources(name, revision, recorded):
             meta, path = entry.split("\t", 1)
             if path in ROOT_FILES or path.startswith(tuple(d + "/" for d in SOURCE_DIRS)):
                 blobs[path] = meta.split()[2]
-    extra = [p for p in recorded if p not in blobs and not p.startswith(GENERATED)]
+    # Earlier releases prepared the pinned assets under tools/ui.
+    generated = "ui/apps/chat/dist/" if "ui/apps/chat/CMakeLists.txt" in blobs else "tools/ui/dist/"
+    extra = [p for p in recorded if p not in blobs and not p.startswith(generated)]
     missing = [p for p in blobs if p not in recorded]
     if extra or missing:
         raise SystemExit(f"assemble.sh: {name}: sources differ from {full[:12]}: "

@@ -36,9 +36,11 @@ jobs:
       - name: Prepare pinned UI
         run: python nariq/prepare_ui.py
       - name: Configure CPU backend
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=OFF -DGGML_METAL=OFF -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=OFF -DGGML_METAL=OFF -DGGML_NATIVE=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF
       - name: Build
         run: cmake --build build --config Release -j 3 --target llama-server test-trellis test-trellis-metadata test-gguf test-quantize-fns test-chat test-grammar-parser test-sampling
+      - name: Check the embedded chat UI
+        run: grep -Fq '"index.html"' build/ui/apps/chat/ui.cpp
       - name: Test NariQ operations and model-independent regressions
         run: ctest --test-dir build --output-on-failure -R 'test-(trellis|trellis-metadata|gguf|quantize-fns|chat|grammar-parser|sampling)$'
       - name: Reference, packaging and launcher checks

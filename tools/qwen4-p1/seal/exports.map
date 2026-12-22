@@ -1,0 +1,23 @@
+{
+global:
+    p1_sealkv_indirect_rows;
+    p1_kpool_plan;
+    p1_qsa_topk;
+    ggml_backend_tensor_set_async;
+    ggml_backend_graph_compute_async;
+    llama_free;
+    llama_state_seq_get_size_ext;
+    llama_state_seq_get_data_ext;
+    llama_state_seq_set_data_ext;
+    llama_memory_seq_rm;
+    llama_memory_clear;
+    llama_memory_seq_cp;
+    llama_memory_seq_add;
+    llama_memory_seq_div;
+    llama_memory_seq_keep;
+    _Z21ggml_cuda_op_set_rowsR25ggml_backend_cuda_contextP11ggml_tensor;
+    _Z21ggml_cuda_op_get_rowsR25ggml_backend_cuda_contextP11ggml_tensor;
+    p1_sealkv_attention;
+    _Z27ggml_cuda_lightning_indexerR25ggml_backend_cuda_contextP11ggml_tensor;
+local: *;
+};

@@ -1,13 +1,14 @@
-"""Trellis-coded GGUF conversion for Qwen3.5 / Qwen3.8. See nariq/FORMAT.md.
+"""Trellis-coded GGUF conversion for Qwen3.5 / Qwen3.8 / Qwen4. See nariq/FORMAT.md.
 
 Each coded linear `<module>.{trellis, block_scale, su, sv, row_scale}` becomes a `GGML_TYPE_TRL<k>` tensor (the codes,
 output-tile-major), its side tensors `<w>.trellis_{s16, pre, post}` (and `trellis_pin` / `trellis_pout` where
 llama.cpp's linear-attention V-head order differs from Hugging Face's, or where a side is permuted) and the key
-`trellis.desc.<w>`. A coded embedding takes the same form; a coded lm_head in frequency bands becomes
-`output.band<NN>.*`, `output.vocab_gather` and `trellis.lm_head_bands`, and a coded embedding in frequency bands
-(`quantization_config.embed_bands`) `token_embd.band<NN>.*`, `token_embd.vocab_gather` and `trellis.embed_bands`
-(token t's row is banded row vocab_gather[t]; every band's rows unrotated, a row lookup). Every other tensor goes
-through the upstream Qwen3.5 conversion unchanged.
+`trellis.desc.<w>`. A coded 3D MoE expert tensor (`codes` of shape `(E, kt, nt, words)`, sides `(E, ...)`) becomes a
+3D `GGML_TYPE_TRL<k>` tensor `[K, N, E]` with 2D sides `[..., E]`. A coded embedding takes the same 2D form; a coded
+lm_head in frequency bands becomes `output.band<NN>.*`, `output.vocab_gather` and `trellis.lm_head_bands`, and a coded
+embedding in frequency bands (`quantization_config.embed_bands`) `token_embd.band<NN>.*`, `token_embd.vocab_gather` and
+`trellis.embed_bands` (token t's row is banded row vocab_gather[t]; every band's rows unrotated, a row lookup). Every
+other tensor goes through the upstream Qwen3.5 / Qwen4 conversion unchanged.
 
 A permuted side (`rhtp<b>`: T = H D P, (P v)[i] = v[perm[i]]; the export adds `<module>.perm_rows` / `perm_cols`
 and writes that side's scales in the permuted order) is an `rht<b>` descriptor plus gathers, composed with the
@@ -28,12 +29,14 @@ import gguf
 
 from .base import LazyTorchTensor
 from .qwen import Qwen3_5TextModel
+from .qwen4exp import Qwen4ExpTextModel
 
 logger = logging.getLogger("trellis")
 
 PREFIXES = ("model.language_model.", "language_model.model.", "language_model.", "model.")  # upstream may rename
 PARTS = ("trellis", "block_scale", "su", "sv", "row_scale")
 PERMS = ("perm_rows", "perm_cols")  # a permuted side's permutation (`rhtp<b>`)
+EXTRA_PARTS = ("expert_band",)
 VERSION = 1
 
 
@@ -76,21 +79,26 @@ def descriptor(rec: dict, k: int, n: int) -> list[int]:
 
 
 def parts_of(rec: dict) -> tuple[str, ...]:
-    """The export's tensors of a coded module: PARTS, and `perm_<side>` for each permuted side."""
-    return PARTS + tuple(f"perm_{side}" for side in ("rows", "cols") if rec[side].startswith("rhtp"))
+    """The export's tensors of a coded module: PARTS, `expert_band` if banded_moe, and `perm_<side>` for each permuted side."""
+    extra = ("expert_band",) if rec.get("banded_moe") else ()
+    return PARTS + extra + tuple(f"perm_{side}" for side in ("rows", "cols") if rec[side].startswith("rhtp"))
 
 
-def permutation(t: Tensor, n: int, what: str) -> np.ndarray:
+def permutation(t: Tensor, n: int, what: str, n_exp: int | None = None) -> np.ndarray:
     p = exact_ints(t, np.int64, what)
-    if p.shape != (n,) or not np.array_equal(np.sort(p), np.arange(n)):
-        raise ValueError(f"{what}: not a permutation of {n}")
+    expected = np.arange(n)
+    if n_exp is None:
+        if p.shape != (n,) or not np.array_equal(np.sort(p), expected):
+            raise ValueError(f"{what}: not a permutation of {n}")
+        return p
+    if p.shape != (n_exp, n) or not np.array_equal(np.sort(p, axis=1), np.broadcast_to(expected, (n_exp, n))):
+        raise ValueError(f"{what}: not {n_exp} permutations of {n}")
     return p
 
 
-class TrellisQwen35Model(Qwen3_5TextModel):
-    """The upstream Qwen3.5 text conversion, with the native export's coded tensors written as trellis tensors."""
+class _TrellisMixin:
+    """Shared native trellis GGUF writer for Qwen3.5 and Qwen4Exp text conversions."""
 
-    model_arch = gguf.MODEL_ARCH.QWEN35
     no_mtp = True  # native exports do not carry the multi-token-prediction block
 
     def __init__(self, *args, **kwargs):
@@ -98,7 +106,7 @@ class TrellisQwen35Model(Qwen3_5TextModel):
         quant = self.hparams.get("quantization_config") or {}
         if quant.get("quant_method") != "native_trellis":
             raise ValueError("not a native trellis export (quantization_config.quant_method)")
-        if self.mtp_only:
+        if getattr(self, "mtp_only", False):
             raise ValueError("trellis: --mtp is not supported, native trellis exports carry no MTP block")
         self.trellis_records: dict = quant["modules"]
         # the banded heads: export name -> (GGUF name, record); the record is {"vocab", "bands": [{"key", "n", "record"}]}
@@ -123,8 +131,9 @@ class TrellisQwen35Model(Qwen3_5TextModel):
         if "embed_tokens" in self.trellis_banded:
             self.gguf_writer.add_uint32("trellis.embed_bands", len(self.trellis_banded["embed_tokens"][1]["bands"]))
 
-    # ---- the V-head order of linear attention (upstream `_reorder_v_heads` on index vectors) ----
+    # ---- V-head gathers for the linear-attention layers ----
     def _v_perm(self, n: int, head_dim: int) -> np.ndarray:
+        """Index vector p such that tiled[j] = hf[p[j]] for _reorder_v_heads on axis 0."""
         nk = self.hparams["linear_num_key_heads"]
         nv = self.hparams["linear_num_value_heads"]
         idx = torch.arange(n, dtype=torch.long).unsqueeze(-1)
@@ -152,30 +161,51 @@ class TrellisQwen35Model(Qwen3_5TextModel):
     # ---- writing ----
     def _write_coded(self, gguf_name: str, t: dict[str, Tensor], rec: dict, key: str | None,
                      band: bool = False) -> np.ndarray | None:
-        """Write one coded module; for an lm_head band (`band`) with permuted rows, leave the rows in the permuted
-        order and return argsort(perm_rows) for `output.vocab_gather`."""
-        codes = exact_ints(t["trellis"], np.int16, gguf_name)
-        if codes.ndim != 3 or codes.shape[2] % 16:
-            raise ValueError(f"{gguf_name}: codes of shape {codes.shape} {codes.dtype}")
-        kt, nt, words = codes.shape
-        bits, k, n = words // 16, 16 * kt, 16 * nt
-        if bits != int(rec["bits"]):
-            raise ValueError(f"{gguf_name}: {bits}-bit codes, record says {rec['bits']}")
-        raw = np.ascontiguousarray(codes.transpose(1, 0, 2)).view(np.uint8).reshape(n, k * bits // 8)
-        qtype = getattr(gguf.GGMLQuantizationType, f"TRL{bits}")
+        """Write one coded 2D linear or 3D MoE expert module; for an lm_head band (`band`) with permuted rows,
+        leave the rows in the permuted order and return argsort(perm_rows) for `output.vocab_gather`."""
         base = gguf_name[: -len(".weight")]
-        self.gguf_writer.add_tensor(gguf_name, raw, raw_dtype=qtype)
-        eager = {name: LazyTorchTensor.to_eager(v) for name, v in t.items() if name not in ("trellis", *PERMS)}
+        eager = {name: LazyTorchTensor.to_eager(v) for name, v in t.items() if name not in ("trellis", "expert_band", *PERMS)}
+        scale_f16 = (rec.get("scale_dtype") == "f16")
+        if rec.get("banded_moe"):
+            raw_i8 = exact_ints(t["trellis"], np.int8, gguf_name)
+            eb = exact_ints(t["expert_band"], np.int32, gguf_name + " expert_band")
+            n_exp, n, k = int(rec["shape"][0]), int(rec["shape"][1]), int(rec["shape"][2])
+            if raw_i8.ndim != 1 or eb.shape != (n_exp, 2):
+                raise ValueError(f"{gguf_name}: bad banded_moe shapes raw={raw_i8.shape} eb={eb.shape} expected ({n_exp}, 2)")
+            self.gguf_writer.add_tensor(gguf_name, raw_i8, raw_dtype=gguf.GGMLQuantizationType.I8)
+            self.gguf_writer.add_tensor(base + ".trellis_expert_band", eb)
+            bits = 0
+        else:
+            codes = exact_ints(t["trellis"], np.int16, gguf_name)
+            if codes.ndim == 3 and codes.shape[2] % 16 == 0:
+                n_exp = None
+                kt, nt, words = codes.shape
+                bits, k, n = words // 16, 16 * kt, 16 * nt
+                raw = np.ascontiguousarray(codes.transpose(1, 0, 2)).view(np.uint8).reshape(n, k * bits // 8)
+            elif codes.ndim == 4 and codes.shape[3] % 16 == 0 and not band:
+                n_exp, kt, nt, words = codes.shape
+                bits, k, n = words // 16, 16 * kt, 16 * nt
+                raw = np.ascontiguousarray(codes.transpose(0, 2, 1, 3)).view(np.uint8).reshape(n_exp, n, k * bits // 8)
+            else:
+                raise ValueError(f"{gguf_name}: codes of shape {codes.shape} {codes.dtype}")
+            if bits != int(rec["bits"]):
+                raise ValueError(f"{gguf_name}: {bits}-bit codes, record says {rec['bits']}")
+            qtype = getattr(gguf.GGMLQuantizationType, f"TRL{bits}")
+            self.gguf_writer.add_tensor(gguf_name, raw, raw_dtype=qtype)
         self.gguf_writer.add_tensor(base + ".trellis_s16", eager["block_scale"].to(torch.float16).numpy())
-        self.gguf_writer.add_tensor(base + ".trellis_pre", eager["su"].float().numpy())
-        self.gguf_writer.add_tensor(base + ".trellis_post", (eager["sv"].float() * eager["row_scale"].float()).numpy())
-        pin, pout = self._gathers(key, k, n) if key else (None, None)
+        pre_t = eager["su"].to(torch.float16) if scale_f16 else eager["su"].float()
+        post_t = (eager["sv"].float() * eager["row_scale"].float())
+        post_t = post_t.to(torch.float16) if scale_f16 else post_t
+        self.gguf_writer.add_tensor(base + ".trellis_pre", pre_t.numpy())
+        self.gguf_writer.add_tensor(base + ".trellis_post", post_t.numpy())
+        pin, pout = self._gathers(key, k, n) if (key and n_exp is None) else (None, None)
         inverse_rows = None
         if "perm_cols" in t:  # x_perm[i] = x_hf[perm[i]]; out_proj's x_hf = x_tiled[vhead_pin]
-            perm = permutation(t["perm_cols"], k, gguf_name + " perm_cols")
+            perm = permutation(t["perm_cols"], k, gguf_name + " perm_cols", n_exp=n_exp)
             pin = (perm if pin is None else pin.astype(np.int64)[perm]).astype(np.int32)
         if "perm_rows" in t:  # y_hf[j] = y_perm[argsort(perm)[j]]; in_proj_*'s y_tiled[j] = y_hf[vhead_pout[j]]
-            inverse_rows = np.argsort(permutation(t["perm_rows"], n, gguf_name + " perm_rows"))
+            perm_r = permutation(t["perm_rows"], n, gguf_name + " perm_rows", n_exp=n_exp)
+            inverse_rows = np.argsort(perm_r, axis=-1)
             if band:
                 if pout is not None:
                     raise ValueError(f"{gguf_name}: a band with an output gather")
@@ -187,7 +217,8 @@ class TrellisQwen35Model(Qwen3_5TextModel):
             self.gguf_writer.add_tensor(base + ".trellis_pout", pout)
         self.gguf_writer.add_array(f"trellis.desc.{base}", descriptor(rec, k, n))
         self._written += 1
-        logger.info(f"{gguf_name:<40} trellis {bits} bits, {{{k}, {n}}}, rows {rec['rows']}, cols {rec['cols']}"
+        shape_str = f"{{{k}, {n}, {n_exp}}}" if n_exp is not None else f"{{{k}, {n}}}"
+        logger.info(f"{gguf_name:<40} trellis {bits} bits, {shape_str}, rows {rec['rows']}, cols {rec['cols']}"
                     + (", input gather" if pin is not None else "") + (", output gather" if pout is not None else "")
                     + (", rows into the vocab gather" if band and inverse_rows is not None else ""))
         return inverse_rows if band else None
@@ -195,7 +226,7 @@ class TrellisQwen35Model(Qwen3_5TextModel):
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         module, _, leaf = name.rpartition(".")
         key = self._record_key(module)
-        if leaf in PARTS + PERMS and key is not None:
+        if leaf in PARTS + EXTRA_PARTS + PERMS and key is not None:
             parts = self._pending.setdefault(key, {})
             parts[leaf] = data_torch
             if set(parts) == set(parts_of(self.trellis_records[key])):
@@ -207,6 +238,8 @@ class TrellisQwen35Model(Qwen3_5TextModel):
             self._collect_band(*banded, data_torch)
             return
         if "lm_head" in self.trellis_banded and name == "lm_head.weight":
+            return  # the BF16 copy: the coded bands replace it
+        if "embed_tokens" in self.trellis_banded and name.endswith("embed_tokens.weight"):
             return  # the BF16 copy: the coded bands replace it
         yield from super().modify_tensors(data_torch, name, bid)
 
@@ -256,6 +289,8 @@ class TrellisQwen35Model(Qwen3_5TextModel):
             rec = rec_all["bands"][b]["record"]  # the bands are {"key", "n", "record"}
             if head == "embed_tokens" and rec["rows"] != "none":
                 raise ValueError(f"trellis: embedding band {b} has rows {rec['rows']}; a row lookup needs none")
+            if head == "embed_tokens" and rec["cols"].startswith("rhtp"):
+                raise ValueError(f"trellis: embedding band {b} has cols {rec['cols']}; a row lookup does not support perm_cols")
             inverse = self._write_coded(f"{gguf_name}.band{b:02d}.weight", bands[b], rec, None, band=True)
             n = int(rec_all["bands"][b]["n"])
             if bands[b]["trellis"].shape[1] * 16 != n:
@@ -276,3 +311,15 @@ class TrellisQwen35Model(Qwen3_5TextModel):
         if any(self._bands.values()) or self._vocab_order:
             raise ValueError(f"trellis: incomplete bands of {sorted(h for h, b in self._bands.items() if b)}")
         logger.info(f"trellis: {self._written} coded tensors")
+
+
+class TrellisQwen35Model(_TrellisMixin, Qwen3_5TextModel):
+    """The upstream Qwen3.5 text conversion, with the native export's coded tensors written as trellis tensors."""
+
+    model_arch = gguf.MODEL_ARCH.QWEN35
+
+
+class TrellisQwen4ExpModel(_TrellisMixin, Qwen4ExpTextModel):
+    """The upstream Qwen4Exp text conversion, with native trellis 2D linears, 3D MoE experts, and banded heads."""
+
+    model_arch = gguf.MODEL_ARCH.QWEN4EXP

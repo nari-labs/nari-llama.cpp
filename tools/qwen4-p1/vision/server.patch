@@ -1,0 +1,280 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -25,0 +26,3 @@
++#include "p1-vision/slice.h"
++#include "p1-vision/prefill.h"
++static_assert(p1_vision::rows == p1_prefill::rows, "P1 physical row mismatch");
+@@ -270,0 +274,17 @@
++// A projector can be loaded on text-only requests. Check the actual chunks.
++// find_next_media_chunk(0) searches strictly after row zero.
++static bool p1_has_media(const server_tokens & tokens) {
++    return !tokens.empty() && (tokens[0] == LLAMA_TOKEN_NULL || tokens.find_next_media_chunk(0).first != nullptr);
++}
++
++static bool p1_reset_media(const server_prompt & prompt, bool incoming_media) {
++    // A full reset also releases the device-side protected prefix via seq_rm.
++    return p1_has_media(prompt.tokens) != incoming_media || (incoming_media && !prompt.checkpoints.empty());
++}
++
++static bool p1_can_save(int64_t rows, llama_pos pos_min, llama_pos pos_max) {
++    // A one-row checkpoint can be selected even on full one-row replay.
++    // The scheduler must evaluate one token, forcing a conflicting trim.
++    return rows > 1 && pos_min == rows - 1 && pos_max == pos_min;
++}
++
+@@ -281,0 +302,4 @@
++    std::shared_ptr<p1_vision::Job> p1_job;
++    size_t p1_offset = 0;
++    bool p1_in_image = false;
++    bool p1_resume_image = false;
+@@ -319,2 +343,2 @@
+-    std::unique_ptr<const server_task> task;
+-    std::unique_ptr<const server_task> task_prev; // used for debugging
++    std::shared_ptr<const server_task> task;
++    std::shared_ptr<const server_task> task_prev; // used for debugging
+@@ -477,0 +502,4 @@
++        p1_job.reset();
++        p1_in_image = false;
++        p1_resume_image = false;
++        p1_offset = 0;
+@@ -698 +726,3 @@
+-            if (task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
++            // Never reuse a partially decoded image. Its physical rows are
++            // ahead of the prompt until the whole placeholder is committed.
++            if (p1_in_image || p1_resume_image || task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
+@@ -902,2 +932 @@
+-// returns 0 on success
+-static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
++static void prepare_mtmd_batch(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
+@@ -928,0 +958 @@
++}
+@@ -930 +960,3 @@
+-    res = mtmd_batch_encode(mbatch.get());
++static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx) {
++    prepare_mtmd_batch(slot, mbatch, idx);
++    int32_t res = mtmd_batch_encode(mbatch.get());
+@@ -1147,0 +1180,2 @@
++    std::unique_ptr<p1_vision::Encoder> p1_encoder;
++    p1_prefill::Policy p1_policy;
+@@ -1171,0 +1206,10 @@
++        p1_policy.report();
++        p1_policy = {};
++        // The projector and borrowed chunks outlive every worker call.
++        if (p1_encoder) {
++            for (auto & slot : slots) {
++                slot.p1_job.reset();
++                slot.mbatch.reset();
++            }
++            p1_encoder.reset();
++        }
+@@ -1559,0 +1604,24 @@
++        const bool p1_multi = params_base.n_parallel == p1_prefill::capacity && !params_base.kv_unified &&
++                !spec && !use_mixed_batch() && params_base.cont_batching && !params_base.ctx_shift &&
++                llama_n_ubatch(ctx_tgt) == p1_vision::rows && llama_n_batch(ctx_tgt) == 1024 &&
++                params_base.n_ctx_checkpoints == 1 && std::getenv("P1_SEAL_REWIND");
++        if (mctx && mparams.use_gpu && std::getenv("P1_SEAL_REWIND")) {
++            if (!p1_multi || !mtmd_support_vision(mctx) || mtmd_support_audio(mctx) ||
++                    !mtmd_decode_use_mrope(mctx) || mtmd_decode_use_non_causal(mctx, nullptr)) {
++                SRV_ERR("%s", "P1 vision async refused unsupported profile\n");
++                return false;
++            }
++            p1_encoder = std::make_unique<p1_vision::Encoder>();
++        }
++
++        if (const char * turns = std::getenv("P1_PREFILL_DECODE_TURNS")) {
++            // An enabled policy is limited to the verified, continuous,
++            // eight-slot packed causal profile. No implicit CPU fallback.
++            if (!p1_multi || (mctx && !p1_encoder) || !p1_policy.configure(turns)) {
++                SRV_ERR("%s", "P1 prefill refused profile or decode turns\n");
++                return false;
++            }
++            SRV_INF("P1 prefill ready rows=%d decodes=%d\n",
++                    p1_prefill::rows, p1_policy.decodes);
++        }
++
+@@ -2098 +2166 @@
+-        slot.task = std::make_unique<const server_task>(std::move(task));
++        slot.task = std::make_shared<const server_task>(std::move(task));
+@@ -3608,0 +3677,11 @@
++        // No runnable text this turn. The queued NEXT_RESPONSE lets us
++        // poll again while still handling cancellation and new admissions.
++        if (p1_encoder && !batch.size()) {
++            for (const auto & slot : slots) {
++                if (slot.p1_job && !slot.p1_job->ready.load(std::memory_order_acquire)) {
++                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
++                    break;
++                }
++            }
++        }
++
+@@ -3966,4 +4045,48 @@
+-        // update the batch with the sampled/drafted tokens
+-        iterate(generating, [&](server_slot & slot) {
+-            slot.handle_last_sampled_token(batch);
+-        });
++        p1_prefill::Turn p1_work;
++        if (p1_policy.decodes) {
++            bool safe = true;
++            uint32_t pending = 0, ready = 0;
++            int total = 0;
++            for (auto & s : slots) {
++                if (!s.is_processing()) continue;
++                if (s.id < 0 || s.id >= p1_prefill::capacity || !s.task ||
++                        s.task->type != SERVER_TASK_TYPE_COMPLETION || s.task->is_child() ||
++                        s.task->is_parent() || s.task->n_tokens_shared || !s.can_split() ||
++                        !s.inp_embd.empty() || !s.lora.empty() || s.audio_stream || s.can_speculate() ||
++                        s.need_embd() || s.task->decision.no_batching || !s.task->decision.span.empty() ||
++                        (slot_batched && slot_batched != &s && !slot_batched->can_batch_with(s))) {
++                    safe = false;
++                    break;
++                }
++                if (s.state == SLOT_STATE_GENERATING) {
++                    if (s.i_batch != -1) safe = false;
++                    continue;
++                }
++                if (s.state != SLOT_STATE_STARTED && s.state != SLOT_STATE_PROCESSING_PROMPT) {
++                    safe = false;
++                    break;
++                }
++                // Admission may restore a checkpoint. Wait to do that until
++                // this slot owns a turn, then trim in the same invocation.
++                const int n = s.task->n_tokens();
++                if (n <= 0 || s.task->tokens[n - 1] == LLAMA_TOKEN_NULL) {
++                    safe = false;
++                    break;
++                }
++                pending |= 1u << s.id;
++                total += std::min(n, p1_prefill::rows + 1);
++                if (!s.p1_job || s.p1_job->ready.load(std::memory_order_acquire)) ready |= 1u << s.id;
++            }
++            p1_work = p1_policy.choose(safe, !generating.empty(), pending, ready, total > p1_prefill::rows);
++        }
++
++        if (p1_work.prompt()) {
++            // The selected prompt renders into an empty logical batch. A
++            // deferred decoder keeps its sampled ID and i_batch == -1.
++            slot_batched = nullptr;
++        } else {
++            iterate(generating, [&](server_slot & slot) {
++                slot.handle_last_sampled_token(batch);
++            });
++            if (p1_work.decode_only()) return;
++        }
+@@ -3977,0 +4101,17 @@
++        // One physical image microbatch per scheduler turn, even when
++        // several slots have images ready. All generating slots still run.
++        server_slot * p1_turn = nullptr;
++        if (p1_encoder) {
++            for (size_t i = 0; i < slots.size(); ++i) {
++                auto & s = slots[(p1_encoder->next_slot + i) % slots.size()];
++                if (!p1_work.accepts(s.id)) continue;
++                if (s.state != SLOT_STATE_PROCESSING_PROMPT) continue;
++                if (s.p1_job ? s.p1_job->ready.load(std::memory_order_acquire) :
++                        s.mbatch && s.prompt.n_tokens() < s.task->n_tokens() &&
++                            s.task->tokens[s.prompt.n_tokens()] == LLAMA_TOKEN_NULL) {
++                    p1_turn = &s;
++                    break;
++                }
++            }
++        }
++
+@@ -3982,0 +4123 @@
++                if (!p1_work.accepts(slot.id)) return;
+@@ -4011,0 +4153,3 @@
++                    const bool p1_rewind = std::getenv("P1_SEAL_REWIND") != nullptr;
++                    const bool p1_media = p1_rewind && p1_has_media(input_tokens);
++
+@@ -4104 +4248,7 @@
+-                            if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
++                            // With M-RoPE, logical positions do not count physical cache rows.
++                            // Keep ordinary native appends within a media-bearing history.
++                            const bool p1_reset = p1_rewind && p1_reset_media(slot.prompt, p1_media);
++                            if (p1_media || p1_reset) {
++                                SLT_TRC(slot, "P1 SealKV media guard incoming=%d reset=%d\n", int(p1_media), int(p1_reset));
++                            }
++                            if (!p1_reset && slot.task->params.cache_prompt && !slot.task->is_stateless()) {
+@@ -4325,0 +4476,2 @@
++                    if (slot.p1_in_image && p1_turn != &slot) return;
++
+@@ -4333 +4485,8 @@
+-                    SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
++                    // The logical cursor is unchanged inside a single M-RoPE
++                    // image. A second trim here would erase preceding slices.
++                    // A yield immediately after an image is inside the
++                    // original M-RoPE work item. Do not trim that boundary.
++                    if (!slot.p1_in_image && !slot.p1_resume_image) {
++                        SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
++                        slot.mem.seq_rm(slot.id, p0, -1);
++                    }
+@@ -4335 +4494 @@
+-                    slot.mem.seq_rm(slot.id, p0, -1);
++                    slot.p1_resume_image = false;
+@@ -4369 +4528 @@
+-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
++                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0 && !p1_media;
+@@ -4402,0 +4562,55 @@
++                        if (p1_encoder) {
++                            const auto * chunk = input_tokens.find_chunk(cur_token_idx).get();
++                            const auto * image = mtmd_input_chunk_get_tokens_image(chunk);
++                            const size_t total = mtmd_input_chunk_get_n_tokens(chunk);
++                            const size_t offset = slot.p1_offset;
++                            slot.p1_in_image = true;
++                            if (!image || mtmd_decode_use_non_causal(slot.mctx, chunk) || offset >= total) {
++                                ++p1_encoder->decode_errors;
++                                throw std::runtime_error("P1 vision expected a causal image");
++                            }
++                            const bool receiving = bool(slot.p1_job);
++                            if (receiving) slot.mbatch = p1_encoder->take(slot.p1_job, slot.task);
++                            float * embd = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk) : nullptr;
++                            if (!embd) {
++                                if (receiving || offset) {
++                                    ++p1_encoder->decode_errors;
++                                    throw std::runtime_error("P1 vision missing encoded rows");
++                                }
++                                prepare_mtmd_batch(slot, slot.mbatch, cur_token_idx);
++                                slot.p1_job = p1_encoder->submit(slot.task, std::move(slot.mbatch));
++                                return;
++                            }
++                            if (p1_turn != &slot) return;
++                            p1_turn = nullptr;
++                            p1_encoder->next_slot = (slot.id + 1) % slots.size();
++                            const size_t n = std::min(p1_vision::rows, total - offset);
++                            SLT_INF(slot, "decoding image batch %zu/%zu, n_tokens_batch = %zu\n",
++                                    1 + offset / p1_vision::rows, 1 + (total - 1) / p1_vision::rows, n);
++                            metrics_pre_decode();
++                            int status = -1;
++                            queue_tasks.yield_to_queue([&]() {
++                                status = p1_vision::decode_slice(slot.ctx_tgt, slot.id, image, embd,
++                                        slot.prompt.tokens.pos_next(), offset, n);
++                            });
++                            if (status != 0) {
++                                ++p1_encoder->decode_errors;
++                                throw std::runtime_error("P1 vision failed to decode image rows");
++                            }
++                            ++p1_encoder->slices;
++                            metrics_queue_prompt(n);
++                            slot.stats.n_prompt_processed += n;
++                            slot.stats.update_prompt_last();
++                            slot.p1_offset += n;
++                            if (slot.p1_offset < total) return;
++                            slot.prompt.tokens.push_back_placeholder(chunk);
++                            slot.p1_in_image = false;
++                            slot.p1_offset = 0;
++                            has_mtmd = true;
++                            if (p1_work.prompt()) {
++                                slot.p1_resume_image = true;
++                                return;
++                            }
++                            continue;
++                        }
++
+@@ -4441,2 +4655,4 @@
+-                    // add prompt tokens for processing in the current batch
+-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
++                    // Only restrict admission. Leave the native 1024-row
++                    // logical limit and both checkpoint offsets unchanged.
++                    const int p1_limit = p1_work.limit(n_batch);
++                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < p1_limit) {
+@@ -4551 +4767 @@
+-                    if (do_checkpoint && pos_min < 0) {
++                    if (do_checkpoint && (pos_min < 0 || (p1_rewind && !p1_can_save(n_tokens_start, pos_min, pos_max)))) {

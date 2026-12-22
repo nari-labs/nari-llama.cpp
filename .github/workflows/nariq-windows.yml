@@ -17,7 +17,7 @@ on:
         type: string
         default: windows-2022
   pull_request:
-    paths: ['app/**', 'cmake/**', 'common/**', 'ggml/**', 'include/**', 'src/**', 'tests/**', 'tools/**', 'vendor/**', 'scripts/**', 'nariq/**', 'CMakeLists.txt', '.github/workflows/nariq-windows.yml']
+    paths: ['app/**', 'cmake/**', 'common/**', 'ggml/**', 'include/**', 'src/**', 'tests/**', 'tools/**', 'ui/**', 'vendor/**', 'scripts/**', 'nariq/**', 'CMakeLists.txt', '.github/workflows/nariq-windows.yml']
 
 permissions:
   contents: read

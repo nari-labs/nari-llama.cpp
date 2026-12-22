@@ -1,0 +1,13 @@
+{
+global:
+  *p1_trellis_hc*;
+  *_Z20ggml_cuda_op_trellisR*;
+  *ggml_cuda_trellis_group_size*;
+  *ggml_cuda_op_trellis_group*;
+  *ggml_cuda_op_trellis_mlp_chain*;
+  *ggml_cuda_trellis_id_needs_sync*;
+  *ggml_cuda_op_trellis_id*;
+  *ggml_cuda_trellis_moe_mlp_chain*;
+  *ggml_cuda_op_trellis_moe_mlp_chain*;
+local: *;
+};

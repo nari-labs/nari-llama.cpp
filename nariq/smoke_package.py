@@ -59,7 +59,9 @@ with tempfile.TemporaryDirectory() as tmp:
         raise SystemExit("Missing or ambiguous server in package")
     binary = binaries[0]
     info = json.loads((binary.parent / "build-info.json").read_text(encoding="utf-8-sig"))
-    if "tools/ui/dist/index.html" not in info["source_sha256"]:
+    sources = info["source_sha256"]
+    ui = "ui/apps/chat" if "ui/apps/chat/CMakeLists.txt" in sources else "tools/ui"
+    if f"{ui}/dist/index.html" not in sources:
         raise SystemExit("Package does not record pinned UI assets")
     runtime_dirs = [str(p.parent) for p in dest.rglob("libcudart.so.12")]
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "LD_LIBRARY_PATH": os.pathsep.join([str(binary.parent), *runtime_dirs])}

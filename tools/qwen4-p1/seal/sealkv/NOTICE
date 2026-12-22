@@ -1,0 +1,18 @@
+SealKV
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository contains files that are derived from, or copied from, the following projects distributed under the
+Apache License, Version 2.0. Each such file keeps its original copyright and licence header and states its changes.
+None of these projects ships a NOTICE file of its own.
+
+  vLLM (https://github.com/vllm-project/vllm), version 0.16.0
+    Copyright contributors to the vLLM project.
+    Derived: attention forward bodies in sealkv_hf/vllm_stream.py and sealkv_hf/gptoss_hook.py.
+
+  NVIDIA RULER (https://github.com/NVIDIA/RULER), through the RULER task of lm-evaluation-harness
+    Copyright (c) 2024, NVIDIA CORPORATION.  All rights reserved.
+    Vendored: benchmarks/ruler/prepare_niah.py and the RULER helper files listed in benchmarks/ruler/README.md.
+
+Files derived from MIT-licensed projects (LongBench, lm-evaluation-harness, the Qwen2.5-Math evaluation code,
+simple-evals, SWE-bench, tau2-bench) keep their MIT copyright and permission notices in their headers; see
+THIRD_PARTY.md for the complete list of vendored, derived and fetched components.

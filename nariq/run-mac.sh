@@ -85,7 +85,7 @@ trap 'rm -f "$lock"' EXIT
 echo 'Preparing the pinned browser UI'
 python3 "$root/nariq/prepare_ui.py"
 echo 'Building llama-server with Metal'
-cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON -DGGML_CUDA=OFF
+cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON -DGGML_CUDA=OFF -DLLAMA_USE_PREBUILT_UI=OFF
 cmake --build "$build" --config Release --target llama-server -j 4
 
 rm -f "$lock"

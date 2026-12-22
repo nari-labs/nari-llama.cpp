@@ -139,6 +139,20 @@ class ReleaseTests(unittest.TestCase):
                           str(self.root / f"out-{case}"), env=self.env)
             self.assertNotEqual(bad.returncode, 0, case)
 
+    def test_assembly_checks_chat_sources_and_generated_assets(self):
+        repo, commit = self.source_repo()
+        chat = repo / "ui/apps/chat"
+        chat.mkdir(parents=True)
+        (chat / "CMakeLists.txt").write_bytes(b"# chat")
+        revision = commit()
+        sources = {"src/a.c": b"int a;\n", "ui/apps/chat/CMakeLists.txt": b"# chat"}
+        for name, path in (("current", "ui/apps/chat/dist/index.html"), ("stale", "tools/ui/dist/index.html")):
+            info = self.no_git_build(revision, {**sources, path: b"ui"})
+            self.archives(self.root / name, "linux", info=info)
+            result = command("bash", str(RELEASE / "assemble.sh"), "page", str(self.root / name), "-",
+                             str(self.root / f"out-{name}"), env=self.env)
+            self.assertEqual(result.returncode == 0, name == "current", result.stderr)
+
     def test_assembly_accepts_revisions_that_differ_only_outside_the_build(self):
         repo, commit = self.source_repo()
         first = commit()

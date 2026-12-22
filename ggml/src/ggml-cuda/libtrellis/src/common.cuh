@@ -223,8 +223,17 @@ __device__ __forceinline__ void hadamard128(float (&v)[4], int lane) {
 // (rows padded against bank conflicts), the rest in registers; each thread rewrites only the cells it read, so the
 // transpose back needs no barrier before it. Reads pre * x[base + k] (x[idx[base + k]] with idx) and leaves the
 // unnormalised H_B of it in tile: entry k at tile[k / 32][k % 32], every thread past the final barrier.
-template <int B, int THREADS>
-__device__ __forceinline__ void rht_row_stages(const float* x, const int32_t* idx, const float* pre, int base,
+template <typename T>
+__device__ __forceinline__ float to_f32(T v);
+template <>
+__device__ __forceinline__ float to_f32<float>(float v) { return v; }
+template <>
+__device__ __forceinline__ float to_f32<__half>(__half v) { return __half2float(v); }
+template <>
+__device__ __forceinline__ float to_f32<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
+
+template <int B, int THREADS, typename PreT = float>
+__device__ __forceinline__ void rht_row_stages(const float* x, const int32_t* idx, const PreT* pre, int base,
                                                float (&tile)[B / 32][33]) {
     static_assert(B % THREADS == 0 && THREADS % 32 == 0 && THREADS <= 1024, "a CTA of whole warps covers the block");
     constexpr int VALUES = B / THREADS;
@@ -234,7 +243,7 @@ __device__ __forceinline__ void rht_row_stages(const float* x, const int32_t* id
     for (int i = 0; i < VALUES; ++i) {
         const int k = tid + i * THREADS;
         float v = x[idx != nullptr ? idx[base + k] : base + k];
-        if (pre) v *= pre[base + k];
+        if (pre) v *= to_f32<PreT>(pre[base + k]);
 #pragma unroll
         for (int h = 1; h < 32; h *= 2) {
             const float other = __shfl_xor_sync(0xffffffff, v, h);
@@ -278,13 +287,5 @@ __device__ __forceinline__ void rht_row_stages(const float* x, const int32_t* id
 // one 8-byte pair.
 __device__ __forceinline__ int frag_pos(int k) { return 4 * ((k & 7) >> 1) + 2 * (k >> 3) + (k & 1); }
 
-template <typename T>
-__device__ __forceinline__ float to_f32(T v);
-template <>
-__device__ __forceinline__ float to_f32<float>(float v) { return v; }
-template <>
-__device__ __forceinline__ float to_f32<__half>(__half v) { return __half2float(v); }
-template <>
-__device__ __forceinline__ float to_f32<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
 
 }  // namespace tq

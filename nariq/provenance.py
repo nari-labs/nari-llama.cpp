@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 root = Path(sys.argv[1]).resolve()
-source_dirs = ("app", "cmake", "common", "conversion", "ggml", "gguf-py/gguf", "include", "scripts", "src", "tools", "vendor", "nariq")
+source_dirs = ("app", "cmake", "common", "conversion", "ggml", "gguf-py/gguf", "include", "scripts", "src", "tools", "ui", "vendor", "nariq")
 root_files = ("CMakeLists.txt", "convert_hf_to_gguf.py", "LICENSE")
 
 

@@ -7,6 +7,8 @@
 #include "unary.cuh"
 
 #include <cmath>
+#include <cstring>
+#include <vector>
 
 #define TRELLIS_CHECK(call)                                                                   \
     do {                                                                                      \
@@ -555,6 +557,495 @@ void ggml_cuda_op_trellis_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor
     trellis_product(ctx, od, xd.ptr, n, nullptr, 0, (float *) down->data);
 }
 
+// gather rows of x [K, ne11, T] (with float strides nb1_f, nb2_f) into contiguous dst [K, M]
+// row_map[m] = t * ne11 + i1 (i.e. flat row index before strides)
+static __global__ void trellis_id_gather_x(const float * __restrict__ src, int64_t nb1_f, int64_t nb2_f, int64_t ne11,
+                                           const int32_t * __restrict__ row_map, float * __restrict__ dst, int K, int M) {
+    const int m = blockIdx.y;
+    if (m >= M) {
+        return;
+    }
+    const int32_t idx = row_map[m];
+    const int64_t t  = idx / ne11;
+    const int64_t i1 = idx % ne11;
+    const float * s = src + i1 * nb1_f + t * nb2_f;
+    float * d = dst + (int64_t) m * K;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < K; j += gridDim.x * blockDim.x) {
+        d[j] = s[j];
+    }
+}
+
+// gather rows of contiguous src [N, M] into contiguous dst [N, M] via src_map[out_row] = sorted_row
+static __global__ void trellis_id_gather_y(const float * __restrict__ src, const int32_t * __restrict__ src_map,
+                                           float * __restrict__ dst, int N, int M) {
+    const int out_row = blockIdx.y;
+    if (out_row >= M) {
+        return;
+    }
+    const int32_t srow = src_map[out_row];
+    const float * s = src + (int64_t) srow * N;
+    float * d = dst + (int64_t) out_row * N;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < N; j += gridDim.x * blockDim.x) {
+        d[j] = s[j];
+    }
+}
+
+static __global__ void trellis_f16_to_f32_k(const __half * __restrict__ src, float * __restrict__ dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = __half2float(src[i]);
+    }
+}
+
+bool ggml_cuda_trellis_id_supported(const ggml_tensor * op) {
+    const ggml_tensor * w    = op->src[0];
+    const ggml_tensor * x    = op->src[1];
+    const ggml_tensor * ids  = op->src[2];
+    const ggml_tensor * pre  = op->src[4];
+    const ggml_tensor * post = op->src[5];
+    const ggml_tensor * eb   = op->src[8];
+    const int32_t * d = (const int32_t *) op->op_params;
+    const bool banded = (eb != nullptr);
+    const bool w_ok = banded ? (w->type == GGML_TYPE_I8 && eb->type == GGML_TYPE_I32 && eb->ne[0] == 2)
+                             : ggml_is_trellis_type(w->type);
+    if (!w_ok || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) ||
+        ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+    if ((pre->type != GGML_TYPE_F32 && pre->type != GGML_TYPE_F16) ||
+        (post->type != GGML_TYPE_F32 && post->type != GGML_TYPE_F16)) {
+        return false;
+    }
+    if (x->nb[1] % sizeof(float) != 0 || x->nb[2] % sizeof(float) != 0 || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    const int64_t K = pre->ne[0], N = post->ne[0];
+    if (d[6] < 0 || d[6] > 8 || !ggml_trellis_desc_supported(K, N, d, 7 + d[6])) {
+        return false;
+    }
+    if (K % 128 != 0 || N > 2097152) {
+        return false;
+    }
+    const int rows_kind = d[0], rows_block = d[1], rows_shards = d[2];
+    const int cols_kind = d[3], cols_block = d[4], cols_shards = d[5];
+    if (!trellis_side_supported(N, rows_kind, rows_block, rows_shards) ||
+        !trellis_side_supported(K, cols_kind, cols_block, cols_shards)) {
+        return false;
+    }
+    const bool in_fused  = cols_kind == 1 && cols_block == 128;
+    const bool out_fused = rows_kind == 1 && rows_block == 128;
+    const bool sep = (cols_kind != 0 && !in_fused) || (rows_kind != 0 && !out_fused);
+    const int64_t M = ids->ne[0] * ids->ne[1];
+    return M <= INT32_MAX && (!sep || M <= 65535);
+}
+
+static void trellis_id_run_expert(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, int32_t e,
+                                  const float * x_ptr, int64_t x_nb1, float * y_ptr, int64_t cnt,
+                                  const int32_t * eb_host) {
+    const ggml_tensor * w    = dst->src[0];
+    const ggml_tensor * s16  = dst->src[3];
+    const ggml_tensor * pre  = dst->src[4];
+    const ggml_tensor * post = dst->src[5];
+    const ggml_tensor * pin  = dst->src[6];
+    const ggml_tensor * pout = dst->src[7];
+    const int64_t K = pre->ne[0], N = post->ne[0];
+
+    ggml_tensor w_s = {};
+    if (eb_host != nullptr) {
+        const int32_t bits  = eb_host[2 * e];
+        const int32_t off16 = eb_host[2 * e + 1];
+        GGML_ASSERT(bits >= 1 && bits <= 6);
+        w_s.type  = (ggml_type) ((int) GGML_TYPE_TRL1 + (bits - 1));
+        w_s.ne[0] = K;
+        w_s.ne[1] = N;
+        w_s.ne[2] = 1;
+        w_s.ne[3] = 1;
+        w_s.nb[0] = ggml_type_size(w_s.type);
+        w_s.nb[1] = ggml_row_size(w_s.type, K);
+        w_s.nb[2] = w_s.nb[1] * (size_t) N;
+        w_s.nb[3] = w_s.nb[2];
+        w_s.data  = (char *) w->data + (int64_t) off16 * 16;
+    } else {
+        w_s = *w;
+        w_s.ne[2] = 1;
+        w_s.nb[3] = w_s.nb[2];
+        w_s.data  = (char *) w->data + (int64_t) e * w->nb[2];
+    }
+
+    ggml_tensor x_s = {};
+    x_s.type  = GGML_TYPE_F32;
+    x_s.ne[0] = K;
+    x_s.ne[1] = cnt;
+    x_s.ne[2] = 1;
+    x_s.ne[3] = 1;
+    x_s.nb[0] = sizeof(float);
+    x_s.nb[1] = (size_t) x_nb1;
+    x_s.nb[2] = x_s.nb[1] * (size_t) cnt;
+    x_s.nb[3] = x_s.nb[2];
+    x_s.data  = const_cast<float *>(x_ptr);
+
+    ggml_tensor s16_s = *s16;
+    s16_s.ne[1] = 1;
+    s16_s.data  = (char *) s16->data + (int64_t) e * s16->nb[1];
+
+    ggml_cuda_pool_alloc<float> pre_f32_buf(ctx.pool());
+    ggml_cuda_pool_alloc<float> post_f32_buf(ctx.pool());
+    cudaStream_t stream = ctx.stream();
+
+    ggml_tensor pre_s = *pre;
+    pre_s.ne[1] = 1;
+    if (pre->type == GGML_TYPE_F16) {
+        pre_f32_buf.alloc((size_t) K);
+        trellis_f16_to_f32_k<<<(unsigned) ((K + 255) / 256), 256, 0, stream>>>(
+            (const __half *) ((const char *) pre->data + (int64_t) e * pre->nb[1]), pre_f32_buf.ptr, (int) K);
+        CUDA_CHECK(cudaGetLastError());
+        pre_s.type  = GGML_TYPE_F32;
+        pre_s.nb[0] = sizeof(float);
+        pre_s.nb[1] = (size_t) K * sizeof(float);
+        pre_s.data  = pre_f32_buf.ptr;
+    } else {
+        pre_s.data  = (char *) pre->data + (int64_t) e * pre->nb[1];
+    }
+
+    ggml_tensor post_s = *post;
+    post_s.ne[1] = 1;
+    if (post->type == GGML_TYPE_F16) {
+        post_f32_buf.alloc((size_t) N);
+        trellis_f16_to_f32_k<<<(unsigned) ((N + 255) / 256), 256, 0, stream>>>(
+            (const __half *) ((const char *) post->data + (int64_t) e * post->nb[1]), post_f32_buf.ptr, (int) N);
+        CUDA_CHECK(cudaGetLastError());
+        post_s.type  = GGML_TYPE_F32;
+        post_s.nb[0] = sizeof(float);
+        post_s.nb[1] = (size_t) N * sizeof(float);
+        post_s.data  = post_f32_buf.ptr;
+    } else {
+        post_s.data  = (char *) post->data + (int64_t) e * post->nb[1];
+    }
+
+    ggml_tensor pin_s = {};
+    ggml_tensor pout_s = {};
+    if (pin != nullptr) {
+        pin_s = *pin;
+        pin_s.ne[1] = 1;
+        pin_s.data  = (char *) pin->data + (int64_t) e * pin->nb[1];
+    }
+    if (pout != nullptr) {
+        pout_s = *pout;
+        pout_s.ne[1] = 1;
+        pout_s.data  = (char *) pout->data + (int64_t) e * pout->nb[1];
+    }
+
+    ggml_tensor dst_s = {};
+    dst_s.type   = GGML_TYPE_F32;
+    dst_s.op     = GGML_OP_TRELLIS;
+    dst_s.ne[0]  = N;
+    dst_s.ne[1]  = cnt;
+    dst_s.ne[2]  = 1;
+    dst_s.ne[3]  = 1;
+    dst_s.nb[0]  = sizeof(float);
+    dst_s.nb[1]  = (size_t) N * sizeof(float);
+    dst_s.nb[2]  = dst_s.nb[1] * (size_t) cnt;
+    dst_s.nb[3]  = dst_s.nb[2];
+    dst_s.data   = y_ptr;
+    dst_s.src[0] = &w_s;
+    dst_s.src[1] = &x_s;
+    dst_s.src[2] = &s16_s;
+    dst_s.src[3] = &pre_s;
+    dst_s.src[4] = &post_s;
+    dst_s.src[5] = pin != nullptr ? &pin_s : nullptr;
+    dst_s.src[6] = pout != nullptr ? &pout_s : nullptr;
+    memcpy(dst_s.op_params, dst->op_params, sizeof(dst_s.op_params));
+
+    ggml_cuda_op_trellis(ctx, &dst_s);
+}
+
+bool ggml_cuda_trellis_id_needs_sync(const ggml_tensor * op) {
+    const ggml_tensor * w    = op->src[0];
+    const ggml_tensor * ids  = op->src[2];
+    const ggml_tensor * s16  = op->src[3];
+    const ggml_tensor * pre  = op->src[4];
+    const ggml_tensor * post = op->src[5];
+    const ggml_tensor * pin  = op->src[6];
+    const ggml_tensor * pout = op->src[7];
+    const ggml_tensor * eb   = op->src[8];
+    const int64_t K = pre->ne[0], N = post->ne[0];
+    if (ids->ne[1] != 1 || ids->ne[0] < 1 || ids->ne[0] > 64 || pin != nullptr || pout != nullptr) {
+        return true;
+    }
+    const size_t pre_es  = ggml_element_size(pre);
+    const size_t post_es = ggml_element_size(post);
+    if ((eb == nullptr && w->nb[2] % 16 != 0) || s16->nb[1] % sizeof(uint16_t) != 0 ||
+        pre->nb[1] % pre_es != 0 || post->nb[1] % post_es != 0) {
+        return true;
+    }
+    const int32_t * d = (const int32_t *) op->op_params;
+    const int rows_kind = d[0], rows_block = d[1];
+    const int cols_kind = d[3], cols_block = d[4];
+    const bool cols_ok = (cols_kind == 0) ||
+                         (cols_kind == 1 && (cols_block == 128 ||
+                                             (cols_block >= 256 && cols_block <= 4096 &&
+                                              (cols_block & (cols_block - 1)) == 0 && K % cols_block == 0)));
+    const bool rows_ok = (rows_kind == 0) ||
+                         (rows_kind == 1 && (rows_block == 128 ||
+                                             (rows_block >= 256 && rows_block <= 4096 &&
+                                              (rows_block & (rows_block - 1)) == 0 && N % rows_block == 0)));
+    if (!cols_ok || !rows_ok) {
+        return true;
+    }
+    return tq_gemv_moe_workspace_bytes((int) K, (int) N, (int) ids->ne[0]) == 0;
+}
+
+static void trellis_id_fast(ggml_backend_cuda_context & ctx, ggml_tensor * dst, bool apply_out_rht) {
+    const ggml_tensor * w    = dst->src[0];
+    const ggml_tensor * x    = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    const ggml_tensor * s16  = dst->src[3];
+    const ggml_tensor * pre  = dst->src[4];
+    const ggml_tensor * post = dst->src[5];
+    const ggml_tensor * eb   = dst->src[8];
+    const int64_t K = pre->ne[0], N = post->ne[0], ne11 = x->ne[1], n_used = ids->ne[0];
+    const int32_t * d = (const int32_t *) dst->op_params;
+    const int rows_kind = d[0], rows_block = d[1];
+    const int cols_kind = d[3], cols_block = d[4];
+    const int bits = eb != nullptr ? 0 : ((int) w->type - (int) GGML_TYPE_TRL1 + 1);
+    const int cb = cols_kind == 0 ? 0 : cols_block;
+    const bool out_fused = apply_out_rht && rows_kind == 1 && rows_block == 128;
+    const bool out_rht = apply_out_rht && rows_kind == 1 && rows_block >= 256;
+    const int pre_f16  = pre->type  == GGML_TYPE_F16 ? 1 : 0;
+    const int post_f16 = post->type == GGML_TYPE_F16 ? 1 : 0;
+    const int flags = (out_fused ? TQ_HAD128_OUT : 0) | (pre_f16 ? TQ_PRE_F16 : 0) | (post_f16 ? TQ_POST_F16 : 0);
+    const void * gemv_post = (!apply_out_rht || out_rht) ? nullptr : post->data;
+    const size_t wsb = tq_gemv_moe_workspace_bytes((int) K, (int) N, (int) n_used);
+    ggml_cuda_pool_alloc<char> wbuf(ctx.pool(), wsb + 256);
+    char * ws = trellis_align256(wbuf.ptr);
+    cudaStream_t stream = ctx.stream();
+    const int64_t pre_stride_el  = (int64_t) (pre->nb[1]  / ggml_element_size(pre));
+    const int64_t post_stride_el = (int64_t) (post->nb[1] / ggml_element_size(post));
+    TRELLIS_CHECK(tq_gemv_moe_id_ex(
+        w->data, bits, eb != nullptr ? (const int32_t *) eb->data : nullptr,
+        (int) K, (int) N, eb != nullptr ? 0 : (int64_t) w->nb[2],
+        s16->data, (int64_t) (s16->nb[1] / sizeof(uint16_t)), TQ_INT8_MULT,
+        (const float *) x->data, (int64_t) (x->nb[1] / sizeof(float)), (int) ne11,
+        (const int32_t *) ids->data, (int) n_used, cb,
+        pre->data, pre_stride_el,
+        dst->data, TQ_F32, gemv_post, post_stride_el,
+        flags, ws, wsb, stream));
+    if (out_rht) {
+        TRELLIS_CHECK(tq_rht_moe_out_ex(
+            (float *) dst->data, (int) N, (const int32_t *) ids->data, (int) n_used, rows_block,
+            post->data, post_stride_el, post_f16, stream));
+    }
+}
+
+void ggml_cuda_op_trellis_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * x    = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    const ggml_tensor * pre  = dst->src[4];
+    const ggml_tensor * post = dst->src[5];
+    const ggml_tensor * eb   = dst->src[8];
+    const int64_t K = pre->ne[0], N = post->ne[0], E = pre->ne[1];
+    const int64_t ne11 = x->ne[1];
+    const int64_t n_used = ids->ne[0], T = ids->ne[1], M = n_used * T;
+    cudaStream_t stream = ctx.stream();
+
+    // Zero-sync CUDA-Graph-capturable decode fast path (T == 1): all n_used experts in parallel on GPU
+    if (!ggml_cuda_trellis_id_needs_sync(dst)) {
+        trellis_id_fast(ctx, dst, true);
+        return;
+    }
+
+    std::vector<char> ids_host(ggml_nbytes(ids));
+    CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
+    std::vector<int32_t> eb_host;
+    if (eb != nullptr) {
+        eb_host.resize((size_t) (2 * E));
+        CUDA_CHECK(cudaMemcpyAsync(eb_host.data(), eb->data, (size_t) (2 * E) * sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const int32_t * eb_ptr = eb != nullptr ? eb_host.data() : nullptr;
+
+    auto id_of = [&](int64_t t, int64_t u) -> int32_t {
+        const int32_t e = *(const int32_t *) (ids_host.data() + t * ids->nb[1] + u * ids->nb[0]);
+        GGML_ASSERT(e >= 0 && e < E);
+        return e;
+    };
+
+    // Decode fallback path (T == 1)
+    if (T == 1) {
+        for (int64_t u = 0; u < n_used; ++u) {
+            const int32_t e = id_of(0, u);
+            const float * x_u = (const float *) ((const char *) x->data + (u % ne11) * x->nb[1]);
+            float * y_u = (float *) dst->data + u * N;
+            trellis_id_run_expert(ctx, dst, e, x_u, (int64_t) x->nb[1], y_u, 1, eb_ptr);
+        }
+        return;
+    }
+
+    // Batched path (T > 1): bucket (t, u) pairs by expert in O(E + M), gather x, run active experts, scatter y
+    std::vector<int32_t> counts((size_t) E, 0);
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t u = 0; u < n_used; ++u) {
+            counts[(size_t) id_of(t, u)]++;
+        }
+    }
+    std::vector<int32_t> offsets((size_t) E + 1, 0);
+    for (int64_t e = 0; e < E; ++e) {
+        offsets[(size_t) e + 1] = offsets[(size_t) e] + counts[(size_t) e];
+    }
+    std::vector<int32_t> cursor(offsets.begin(), offsets.end());
+    std::vector<int32_t> maps_host((size_t) (2 * M));
+    int32_t * to_sorted   = maps_host.data();
+    int32_t * from_sorted = maps_host.data() + M;
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t u = 0; u < n_used; ++u) {
+            const int32_t e = id_of(t, u);
+            const int32_t pos = cursor[(size_t) e]++;
+            to_sorted[pos] = (int32_t) (t * ne11 + (u % ne11));
+            from_sorted[t * n_used + u] = pos;
+        }
+    }
+
+    ggml_cuda_pool_alloc<int32_t> maps_dev(ctx.pool(), (size_t) (2 * M));
+    ggml_cuda_pool_alloc<float>   x_sorted(ctx.pool(), (size_t) (K * M));
+    ggml_cuda_pool_alloc<float>   y_sorted(ctx.pool(), (size_t) (N * M));
+
+    CUDA_CHECK(cudaMemcpyAsync(maps_dev.ptr, maps_host.data(), (size_t) (2 * M) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    const int threads = 256;
+    const int bx = std::min<int>((int) ((K + threads - 1) / threads), 64);
+    trellis_id_gather_x<<<dim3(bx, (unsigned) M), threads, 0, stream>>>(
+        (const float *) x->data, (int64_t) (x->nb[1] / sizeof(float)), (int64_t) (x->nb[2] / sizeof(float)), ne11,
+        maps_dev.ptr, x_sorted.ptr, (int) K, (int) M);
+    CUDA_CHECK(cudaGetLastError());
+
+    for (int64_t e = 0; e < E; ++e) {
+        const int32_t cnt = counts[(size_t) e];
+        if (cnt == 0) {
+            continue;
+        }
+        const int64_t off = offsets[(size_t) e];
+        trellis_id_run_expert(ctx, dst, (int32_t) e, x_sorted.ptr + off * K, K * (int64_t) sizeof(float),
+                              y_sorted.ptr + off * N, cnt, eb_ptr);
+    }
+
+    const int by = std::min<int>((int) ((N + threads - 1) / threads), 64);
+    trellis_id_gather_y<<<dim3(by, (unsigned) M), threads, 0, stream>>>(
+        y_sorted.ptr, maps_dev.ptr + M, (float *) dst->data, (int) N, (int) M);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+int ggml_cuda_trellis_moe_mlp_chain(const ggml_cgraph * cgraph, int i) {
+    if (i + 3 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * a    = cgraph->nodes[i];
+    const ggml_tensor * b    = cgraph->nodes[i + 1];
+    const ggml_tensor * glu  = cgraph->nodes[i + 2];
+    const ggml_tensor * down = cgraph->nodes[i + 3];
+    if (a->op != GGML_OP_TRELLIS_ID || b->op != GGML_OP_TRELLIS_ID || glu->op != GGML_OP_GLU ||
+        down->op != GGML_OP_TRELLIS_ID) {
+        return 0;
+    }
+    if (!ggml_cuda_trellis_id_supported(a) || !ggml_cuda_trellis_id_supported(b) ||
+        !ggml_cuda_trellis_id_supported(down) || ggml_cuda_trellis_id_needs_sync(a) ||
+        ggml_cuda_trellis_id_needs_sync(b) || ggml_cuda_trellis_id_needs_sync(down)) {
+        return 0;
+    }
+    if (a->src[1] != b->src[1] || a->src[2] != b->src[2] || down->src[2] != a->src[2]) {
+        return 0;
+    }
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 ||
+        glu->src[1] == nullptr || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu)) {
+        return 0;
+    }
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    if (!((gate == a && up == b) || (gate == b && up == a)) || down->src[1] != glu) {
+        return 0;
+    }
+    const int32_t * dg = (const int32_t *) gate->op_params;
+    const int32_t * du = (const int32_t *) up->op_params;
+    const int32_t * dd = (const int32_t *) down->op_params;
+    const int blk = dg[1];
+    if (dg[0] != 1 || du[0] != 1 || du[1] != blk || dd[3] != 1 || dd[4] != blk ||
+        blk < 256 || blk > 4096 || (blk & (blk - 1)) != 0) {
+        return 0;
+    }
+    const int64_t n_ff = gate->src[5]->ne[0];
+    if (up->src[5]->ne[0] != n_ff || down->src[4]->ne[0] != n_ff || n_ff % blk != 0) {
+        return 0;
+    }
+    const ggml_op ops[4] = {GGML_OP_TRELLIS_ID, GGML_OP_TRELLIS_ID, GGML_OP_GLU, GGML_OP_TRELLIS_ID};
+    const int outputs[1] = {i + 3};
+    if (!ggml_can_fuse_subgraph(cgraph, i, 4, ops, outputs, 1)) {
+        return 0;
+    }
+    return 4;
+}
+
+void ggml_cuda_op_trellis_moe_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes) {
+    const ggml_tensor * glu = nodes[2];
+    ggml_tensor * gate = glu->src[0];
+    ggml_tensor * up   = glu->src[1];
+    ggml_tensor * down = nodes[3];
+
+    // Raw gate & up products (skipping output RHT + post, which fuse into swiglu_rht_prep_moe_k)
+    trellis_id_fast(ctx, gate, false);
+    trellis_id_fast(ctx, up, false);
+
+    const ggml_tensor * wd     = down->src[0];
+    const ggml_tensor * ids    = down->src[2];
+    const ggml_tensor * s16_d  = down->src[3];
+    const ggml_tensor * pre_d  = down->src[4];
+    const ggml_tensor * post_d = down->src[5];
+    const ggml_tensor * eb_d   = down->src[8];
+    const ggml_tensor * post_g = gate->src[5];
+    const ggml_tensor * post_u = up->src[5];
+
+    const int64_t K = pre_d->ne[0], N = post_d->ne[0], n_used = ids->ne[0];
+    const int32_t * dd = (const int32_t *) down->op_params;
+    const int rows_kind = dd[0], rows_block = dd[1], cols_block = dd[4];
+    const int bits = eb_d != nullptr ? 0 : ((int) wd->type - (int) GGML_TYPE_TRL1 + 1);
+    const bool out_fused = rows_kind == 1 && rows_block == 128;
+    const bool out_rht   = rows_kind == 1 && rows_block >= 256;
+    const int post_g_f16 = post_g->type == GGML_TYPE_F16 ? 1 : 0;
+    const int post_u_f16 = post_u->type == GGML_TYPE_F16 ? 1 : 0;
+    const int pre_d_f16  = pre_d->type  == GGML_TYPE_F16 ? 1 : 0;
+    const int post_d_f16 = post_d->type == GGML_TYPE_F16 ? 1 : 0;
+    const int flags = (out_fused ? TQ_HAD128_OUT : 0) | (post_d_f16 ? TQ_POST_F16 : 0);
+    const void * gemv_post = out_rht ? nullptr : post_d->data;
+
+    const size_t wsb = tq_gemv_moe_workspace_bytes((int) K, (int) N, (int) n_used);
+    ggml_cuda_pool_alloc<char> wbuf(ctx.pool(), wsb + 256);
+    char * ws = trellis_align256(wbuf.ptr);
+    cudaStream_t stream = ctx.stream();
+
+    const int64_t post_g_stride = (int64_t) (post_g->nb[1] / ggml_element_size(post_g));
+    const int64_t post_u_stride = (int64_t) (post_u->nb[1] / ggml_element_size(post_u));
+    const int64_t pre_d_stride  = (int64_t) (pre_d->nb[1]  / ggml_element_size(pre_d));
+    const int64_t post_d_stride = (int64_t) (post_d->nb[1] / ggml_element_size(post_d));
+
+    TRELLIS_CHECK(tq_gemv_moe_swiglu_down_ex(
+        wd->data, bits, eb_d != nullptr ? (const int32_t *) eb_d->data : nullptr,
+        (int) K, (int) N, eb_d != nullptr ? 0 : (int64_t) wd->nb[2],
+        s16_d->data, (int64_t) (s16_d->nb[1] / sizeof(uint16_t)), TQ_INT8_MULT,
+        (const float *) gate->data, (const float *) up->data,
+        (const int32_t *) ids->data, (int) n_used, cols_block,
+        post_g->data, post_g_stride, post_g_f16,
+        post_u->data, post_u_stride, post_u_f16,
+        pre_d->data, pre_d_stride, pre_d_f16,
+        down->data, TQ_F32, gemv_post, post_d_stride,
+        flags, ws, wsb, stream));
+    if (out_rht) {
+        TRELLIS_CHECK(tq_rht_moe_out_ex(
+            (float *) down->data, (int) N, (const int32_t *) ids->data, (int) n_used, rows_block,
+            post_d->data, post_d_stride, post_d_f16, stream));
+    }
+}
+
 #else
 
 bool ggml_cuda_trellis_supported(const ggml_tensor * op) {
@@ -593,4 +1084,32 @@ void ggml_cuda_op_trellis_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor
     GGML_ABORT("trellis: this build has no libtrellis");
 }
 
+bool ggml_cuda_trellis_id_supported(const ggml_tensor * op) {
+    GGML_UNUSED(op);
+    return false;
+}
+
+bool ggml_cuda_trellis_id_needs_sync(const ggml_tensor * op) {
+    GGML_UNUSED(op);
+    return true;
+}
+
+void ggml_cuda_op_trellis_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+    GGML_ABORT("trellis: this build has no libtrellis (configure with -DGGML_CUDA_TRELLIS_DIR=<libtrellis folder>)");
+}
+
+
+int ggml_cuda_trellis_moe_mlp_chain(const ggml_cgraph * cgraph, int i) {
+    GGML_UNUSED(cgraph);
+    GGML_UNUSED(i);
+    return 0;
+}
+
+void ggml_cuda_op_trellis_moe_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes) {
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(nodes);
+    GGML_ABORT("trellis: this build has no libtrellis");
+}
 #endif

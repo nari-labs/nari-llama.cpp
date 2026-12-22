@@ -1,0 +1,60 @@
+--- a/top-k.cu
++++ b/top-k.cu
+@@ -149,24 +149,35 @@
+ 
+     const int row = blockIdx.x;
+     const int tid = threadIdx.x;
+-    __shared__ int histogram[NBINS];
+ 
+     int count = 0;
+     for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
+         const size_t offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
+         count += block_histograms[offset + tid];
+     }
+-    histogram[tid] = count;
++    // Prefix sums over descending bins find the same rank as the serial
++    // scan while preserving the original gather kernel's index tie break.
++    static_assert(NBINS == 256 && BLOCK_SIZE == 256);
++    __shared__ int totals[8];
++    const int lane = tid % 32, warp = tid / 32;
++    int suffix = count;
++    const top_k_radix_state before = states[row];
++#pragma unroll
++    for (int distance = 1; distance < 32; distance *= 2) {
++        int other = __shfl_down_sync(0xffffffffu, suffix, distance);
++        if (lane + distance < 32) suffix += other;
++    }
++    if (lane == 0) totals[warp] = suffix;
+     __syncthreads();
+-
+-    if (tid == 0) {
+-        top_k_radix_state state = states[row];
+-        int bin = NBINS - 1;
+-        while (bin > 0 && histogram[bin] < state.rank) {
+-            state.rank -= histogram[bin--];
+-        }
+-        state.prefix |= (uint32_t) bin << shift;
+-        state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
++#pragma unroll
++    for (int i = 1; i < 8; i++) {
++        if (i > warp) suffix += totals[i];
++    }
++    if (suffix >= before.rank && suffix - count < before.rank) {
++        top_k_radix_state state = before;
++        state.rank -= suffix - count;
++        state.prefix |= (uint32_t)tid << shift;
++        state.prefix_mask |= (uint32_t)(NBINS - 1) << shift;
+         states[row] = state;
+     }
+ }
+@@ -317,7 +328,10 @@
+     }
+ }
+ 
++extern "C" bool p1_qsa_topk(ggml_backend_cuda_context &, ggml_tensor *) __attribute__((weak));
++
+ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    if (p1_qsa_topk && p1_qsa_topk(ctx, dst)) return;
+     const ggml_tensor * src0   = dst->src[0];
+     const float *       src0_d = (const float *) src0->data;
+     int *               dst_d  = (int *) dst->data;

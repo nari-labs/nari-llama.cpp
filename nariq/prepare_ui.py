@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory(dir=cache) as tmp:
         tar.extractall(dest)
     if not (dest / "index.html").is_file() or not (dest / "index.html").stat().st_size:
         raise SystemExit("UI archive contains no index.html")
-    output = root / "tools/ui/dist"
+    output = root / "ui/apps/chat/dist"
     if output.exists():
         shutil.rmtree(output)
     shutil.copytree(dest, output)

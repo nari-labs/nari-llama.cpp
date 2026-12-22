@@ -90,6 +90,8 @@ int tq_repack(const void* src, int64_t src_stride_k, int64_t src_stride_n, void*
 // module, for calls ordered on one stream; concurrent calls need their own. N <= 2,097,152.
 #define TQ_HAD128_OUT 1
 #define TQ_HAD128_IN 2
+#define TQ_PRE_F16 4
+#define TQ_POST_F16 8
 #define TQ_GEMV_COUNTER_BYTES 65536
 size_t tq_gemv_workspace_bytes(int K, int N, int rows);
 int tq_gemv(const tq_matrix* m, const void* x, tq_dtype x_type, int64_t x_stride, int rows, void* out,
@@ -110,6 +112,45 @@ int tq_gemv(const tq_matrix* m, const void* x, tq_dtype x_type, int64_t x_stride
 // one launch fewer and without x_rot in memory. x: fp32; out: N entries; ws: tq_gemv_workspace_bytes(K, N, 1).
 int tq_gemv_rht(const tq_matrix* m, const float* x, const int32_t* idx, int block, const float* pre, void* out,
                 tq_dtype out_type, const float* post, int flags, void* ws, size_t ws_bytes, void* stream);
+
+// Zero-sync device-indexed MoE decode GEMV (one token row, n_used experts selected by device ids[n_used]).
+// Runs all n_used experts in parallel with zero host sync (CUDA-Graph capturable).
+// cols_block: 0 (identity), 128 (TQ_HAD128_IN), or 256/512/1024/2048/4096 (blockwise input RHT fused into prepare).
+// codes_stride_bytes: byte stride between experts in m->codes; s16_stride_el: fp16 element stride in m->block_scale;
+// pre_stride / post_stride: fp32 element stride between experts in pre / post.
+size_t tq_gemv_moe_workspace_bytes(int K, int N, int n_used);
+int tq_gemv_moe_id(const tq_matrix* m, int64_t codes_stride_bytes, int64_t s16_stride_el, const float* x,
+                   int64_t x_stride, int ne11, const int32_t* ids, int n_used, int cols_block, const float* pre,
+                   int64_t pre_stride, void* out, tq_dtype out_type, const float* post, int64_t post_stride, int flags,
+                   void* ws, size_t ws_bytes, void* stream);
+int tq_rht_moe_out(float* y, int N, const int32_t* ids, int n_used, int block, const float* post, int64_t post_stride,
+                   void* stream);
+// Fused MoE SwiGLU + down GEMV: takes raw gate/up [K_down, n_used], applies rht<block> + post_g/post_u,
+// SiLU(g)*u * pre_d, rht<block> + prep_block straight into down GEMV workspace, then runs down GEMV.
+int tq_gemv_moe_swiglu_down(const tq_matrix* m_down, int64_t codes_stride_bytes, int64_t s16_stride_el,
+                            const float* raw_gate, const float* raw_up, const int32_t* ids, int n_used, int block,
+                            const float* post_g, int64_t post_g_stride, const float* post_u, int64_t post_u_stride,
+                            const float* pre_d, int64_t pre_d_stride, void* out, tq_dtype out_type,
+                            const float* post_d, int64_t post_d_stride, int flags, void* ws, size_t ws_bytes,
+                            void* stream);
+
+// Extended MoE decode entrypoints supporting FP16 pre/post scales (TQ_PRE_F16 / TQ_POST_F16) and
+// banded per-expert bitwidths (expert_band != null: I32 [2, E] with (bits, byte_offset/16) per expert).
+int tq_gemv_moe_id_ex(const void* codes, int bits, const int32_t* expert_band, int K, int N,
+                      int64_t codes_stride_bytes, const void* s16, int64_t s16_stride_el, uint32_t mult,
+                      const float* x, int64_t x_stride, int ne11, const int32_t* ids, int n_used, int cols_block,
+                      const void* pre, int64_t pre_stride_el, void* out, tq_dtype out_type, const void* post,
+                      int64_t post_stride_el, int flags, void* ws, size_t ws_bytes, void* stream);
+int tq_rht_moe_out_ex(float* y, int N, const int32_t* ids, int n_used, int block, const void* post,
+                      int64_t post_stride_el, int post_f16, void* stream);
+int tq_gemv_moe_swiglu_down_ex(const void* codes_down, int bits_down, const int32_t* expert_band_down, int K_down,
+                               int N_down, int64_t codes_stride_bytes, const void* s16_down, int64_t s16_stride_el,
+                               uint32_t mult, const float* raw_gate, const float* raw_up, const int32_t* ids,
+                               int n_used, int block, const void* post_g, int64_t post_g_stride_el, int post_g_f16,
+                               const void* post_u, int64_t post_u_stride_el, int post_u_f16, const void* pre_d,
+                               int64_t pre_d_stride_el, int pre_d_f16, void* out, tq_dtype out_type,
+                               const void* post_d, int64_t post_d_stride_el, int flags, void* ws, size_t ws_bytes,
+                               void* stream);
 
 size_t tq_gemv_group_workspace_bytes(int n, const tq_matrix* ms, int rows);
 int tq_gemv_group(int n, const tq_matrix* ms, const void* x, tq_dtype x_type, int64_t x_stride, int rows,

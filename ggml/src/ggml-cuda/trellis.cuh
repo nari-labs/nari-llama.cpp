@@ -2,10 +2,16 @@
 
 #include "common.cuh"
 
-// trellis fork: GGML_OP_TRELLIS (ggml_trellis_mul_mat) through libtrellis
+// trellis fork: GGML_OP_TRELLIS (ggml_trellis_mul_mat) and GGML_OP_TRELLIS_ID through libtrellis
 void ggml_cuda_op_trellis(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 bool ggml_cuda_trellis_supported(const ggml_tensor * op);
+
+void ggml_cuda_op_trellis_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+bool ggml_cuda_trellis_id_supported(const ggml_tensor * op);
+
+bool ggml_cuda_trellis_id_needs_sync(const ggml_tensor * op);
 
 static const int TRELLIS_GROUP_MAX = 8; // tq_gemv_group's members
 
@@ -26,3 +32,9 @@ int ggml_cuda_trellis_mlp_chain(const ggml_cgraph * cgraph, int i);
 // The chain: the group's raw products, then the two output rotations, the swiglu and down's input rotation as one
 // kernel, then down's product. The same bytes as the four nodes one by one; the swiglu node's dst is not written.
 void ggml_cuda_op_trellis_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes);
+
+// Zero-sync MoE MLP chain (T == 1): nodes[i], nodes[i+1] up/gate TRELLIS_ID of same x and ids,
+// nodes[i+2] swiglu(gate, up), nodes[i+3] down TRELLIS_ID reading it, with matching rht<b> (256-4096)
+// between gate/up outputs and down input. Returns 4 when fusible (0 otherwise).
+int ggml_cuda_trellis_moe_mlp_chain(const ggml_cgraph * cgraph, int i);
+void ggml_cuda_op_trellis_moe_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes);
