@@ -126,17 +126,25 @@ static void run_device(ggml_backend_t backend, int bits, int mode, int columns) 
     const int nd = 7 + desc[6];
     const bool permute = mode >= 2;
     auto * y = ggml_trellis_mul_mat(ctx, w, x, scale, pre, post, permute ? pin : nullptr, permute ? pout : nullptr, desc, nd);
+    const std::string name = ggml_backend_name(backend);
+    const bool cuda = name.find("CUDA") == 0;
+    if (cuda && K % 128 != 0) {
+        // libtrellis consumes complete 128-element input tiles.
+        check(!ggml_backend_supports_op(backend, y), "CUDA accepted a partial trellis input tile");
+        ggml_free(ctx);
+        return;
+    }
     auto * graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, y);
     check(ggml_backend_supports_op(backend, y), "backend rejected valid coded product");
-    if (std::string(ggml_backend_name(backend)).find("MTL") == 0) {
+    if (cuda || name.find("MTL") == 0) {
         const size_t stride = x->nb[0];
         x->nb[0] = 2*sizeof(float);
-        check(!ggml_backend_supports_op(backend, y), "Metal accepted strided elements");
+        check(!ggml_backend_supports_op(backend, y), "backend accepted strided elements");
         x->nb[0] = stride;
         const int32_t kind = y->op_params[0];
         y->op_params[0] = 9;
-        check(!ggml_backend_supports_op(backend, y), "Metal accepted unsupported transform");
+        check(!ggml_backend_supports_op(backend, y), "backend accepted unsupported transform");
         y->op_params[0] = kind;
     }
     auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
@@ -164,13 +172,26 @@ static void run_device(ggml_backend_t backend, int bits, int mode, int columns) 
     check(ggml_trellis_dequantize(type, codes.data(), K, N, scales.data(), a.data(), b.data(),
         permute ? ip.data() : nullptr, permute ? op.data() : nullptr, desc, nd, dense.data()), "reference decode failed");
     for (int c = 0; c < columns; ++c) {
+        double error_sq = 0, reference_sq = 0;
         for (int n = 0; n < N; ++n) {
             double expected = 0;
             for (int k = 0; k < K; ++k) { expected += double(dense[n*K + k])*input[c*(K + 16) + k]; }
-            if (!std::isfinite(result[c*N + n]) || std::abs(result[c*N + n] - expected) >= 2e-4*(1 + std::abs(expected))) {
+            const double error = result[c*N + n] - expected;
+            if (!std::isfinite(error) || (!cuda && std::abs(error) >= 2e-4*(1 + std::abs(expected)))) {
                 std::fprintf(stderr, "TRL%d mode=%d token=%d row=%d got=%g expected=%g\n", bits, mode, c, n, result[c*N + n], expected);
                 check(false, "device numerical mismatch");
             }
+            error_sq += error * error;
+            reference_sq += expected * expected;
+        }
+        // tq_gemv rounds scaled activations to FP16 before the dot products. Small
+        // outputs can suffer cancellation, so check relative L2 per token against
+        // one FP16 unit roundoff on these deterministic random inputs.
+        constexpr double fp16_roundoff = 1.0 / 2048;
+        if (cuda && error_sq > fp16_roundoff * fp16_roundoff * reference_sq) {
+            std::fprintf(stderr, "TRL%d mode=%d token=%d error L2=%g reference L2=%g\n",
+                         bits, mode, c, std::sqrt(error_sq), std::sqrt(reference_sq));
+            check(false, "CUDA trellis numerical mismatch");
         }
     }
     ggml_backend_buffer_free(buffer);

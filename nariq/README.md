@@ -18,6 +18,18 @@ ctest --test-dir build-cpu --output-on-failure \
 CUDA builds add `-DGGML_CUDA=ON` (compute capability 8.0+; `-DCMAKE_CUDA_ARCHITECTURES` narrows the set). libtrellis is
 vendored under `ggml/src/ggml-cuda/libtrellis`. Metal: [README-metal.md](README-metal.md).
 
+To check a CUDA device against the CPU reference, run these commands from the fork root.
+
+```sh
+cmake -S . -B build-cuda -DGGML_CUDA=ON -DLLAMA_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cuda --target test-trellis -j 4
+build-cuda/bin/test-trellis CUDA0
+```
+
+This checks supported trellis products, rejection of incomplete 128-element input
+tiles and mixed CPU/GPU graphs. CUDA rounds scaled activations to FP16. The
+product check allows a relative L2 error of at most 1/2048 per token.
+
 ## Convert a NariQ checkpoint
 
 `convert_hf_to_gguf.py` detects `quantization_config.quant_method = native_trellis` and hands off to
