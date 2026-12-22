@@ -60,7 +60,7 @@ DeepSWE counts fully solved tasks in one attempt. Terminal-Bench covers a 72-tas
 **Linux x86-64** · NVIDIA driver 570+ · Compute capability 8.0+ · curl
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/nari-labs/nari-llama.cpp/778c62af1be25dffa0365571fe595c33872756b1/nariq/run.sh
+curl -fsSLO https://github.com/nari-labs/nari-llama.cpp/releases/download/b12974-nariv1/run.sh
 bash run.sh 3.0
 ```
 
@@ -108,7 +108,7 @@ On Apple Silicon, follow the [Metal quickstart](nariq/README-metal.md#mac-quick-
 
 ### Linux requirements and options
 
-The [Linux launcher](nariq/run.sh) downloads the [CUDA 12.8 binaries](https://github.com/nari-labs/nari-llama.cpp/releases/tag/b12431-nariv0). They require glibc 2.34 or newer, libstdc++ with `GLIBCXX_3.4.30` and libgomp. On RHEL 9, Rocky 9 or Amazon Linux 2023, use `bash run.sh 3.0 --docker`.
+The [Linux launcher](nariq/run.sh) downloads the [CUDA 12.8 binaries](https://github.com/nari-labs/nari-llama.cpp/releases/tag/b12974-nariv1). They require glibc 2.34 or newer, libstdc++ with `GLIBCXX_3.4.30` and libgomp. On RHEL 9, Rocky 9 or Amazon Linux 2023, use `bash run.sh 3.0 --docker`.
 
 Use `--port 8081` if another server is using port 8080. Other options include `--no-vision`, `--docker` and `--download-only`. Pass server flags after `--` or run `bash run.sh --help`.
 
@@ -116,7 +116,7 @@ The launcher uses the `hf` CLI for parallel model downloads when available. Set 
 
 ### Windows (experimental)
 
-Download [run.ps1](https://github.com/nari-labs/nari-llama.cpp/releases/download/b12431-nariv0/run.ps1) and run it in PowerShell with NVIDIA driver 572 or newer.
+The latest native Windows build is `b12431-nariv0`. Download [run.ps1](https://github.com/nari-labs/nari-llama.cpp/releases/download/b12431-nariv0/run.ps1) and run it in PowerShell with NVIDIA driver 572 or newer.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File run.ps1 -Budget 3.0
@@ -128,12 +128,12 @@ The Windows binaries are unsigned. If Smart App Control blocks them, run the Lin
 
 ### Manual setup
 
-Download the two Linux archives from the [release page](https://github.com/nari-labs/nari-llama.cpp/releases/tag/b12431-nariv0). Install the `hf` CLI with `pip install -U huggingface_hub`.
+Download the two Linux archives from the [release page](https://github.com/nari-labs/nari-llama.cpp/releases/tag/b12974-nariv1). Install the `hf` CLI with `pip install -U huggingface_hub`.
 
 ```sh
 mkdir nari-llama.cpp
-tar -xzf nari-llama.cpp-b12431-nariv0-bin-linux-cuda-12.8-x64.tar.gz --strip-components=1 -C nari-llama.cpp
-tar -xzf cudart-nari-llama.cpp-b12431-nariv0-linux-cuda-12.8-x64.tar.gz --strip-components=1 -C nari-llama.cpp
+tar -xzf nari-llama.cpp-b12974-nariv1-bin-linux-cuda-12.8-x64.tar.gz --strip-components=1 -C nari-llama.cpp
+tar -xzf cudart-nari-llama.cpp-b12974-nariv1-linux-cuda-12.8-x64.tar.gz --strip-components=1 -C nari-llama.cpp
 hf download nari-labs/Qwen3.8-27B-NariQ-GGUF \
     Qwen3.8-27B-NariQ-3.0bpw.gguf Qwen3.8-27B-NariQ-mmproj-BF16.gguf --local-dir .
 ./nari-llama.cpp/llama-server -m Qwen3.8-27B-NariQ-3.0bpw.gguf --mmproj Qwen3.8-27B-NariQ-mmproj-BF16.gguf \
@@ -144,7 +144,7 @@ The server fits the context to free GPU memory. The flag `--fit-target 2560` res
 
 ### Docker
 
-Run this in the folder containing both GGUFs with the NVIDIA Container Toolkit installed.
+The Docker image uses `b12431-nariv0`. Run this in the folder containing both GGUFs with the NVIDIA Container Toolkit installed.
 
 ```sh
 docker run --rm --gpus all -p 127.0.0.1:8080:8080 -v "$PWD:/models:ro" ghcr.io/nari-labs/nari-llama.cpp:b12431-nariv0 \

@@ -1,80 +1,51 @@
-llama.cpp b12431 with NariQ trellis-coded weights: the runtime for the
-[Qwen3.8-27B NariQ GGUFs](https://huggingface.co/nari-labs/Qwen3.8-27B-NariQ-GGUF) at 3.0, 2.5 and 2.0 bits per weight.
-Stock llama.cpp, Ollama and LM Studio cannot load those files yet.
+**NariQ Qwen4-35B-A3B can now run a 128K context on a single GPU with 12 GiB of available VRAM.** This release also updates the Linux launcher for Qwen3.8-27B and brings the standard GGUF build to llama.cpp [b12974](https://github.com/ggml-org/llama.cpp/releases/tag/b12974).
 
-## Quick start (Linux, NVIDIA GPU)
+## Qwen4-35B-A3B · 2.5 bpw
 
-```bash
-curl -fsSLO https://github.com/nari-labs/nari-llama.cpp/releases/download/b12431-nariv0/run.sh
-bash run.sh 3.0   # or 2.5, 2.0
-```
+[Model and benchmarks](https://huggingface.co/nari-labs/Qwen4-35B-A3B-NariQ-GGUF) · [Run guide](https://huggingface.co/nari-labs/Qwen4-35B-A3B-NariQ-GGUF/blob/7461b5c36f218ab1cf2b0af11965185ec50460aa/RUNNING.md) · [Build from source](https://github.com/nari-labs/nari-llama.cpp/blob/b12974-nariv1/tools/qwen4-p1/README.md)
 
-`run.sh` downloads the binaries and the model once, checks every sha256, fits the context to free GPU memory (up to
-262,144 tokens) and serves a chat page and an OpenAI-compatible API at http://127.0.0.1:8080. Options: `--no-vision`,
-`--port N`, `--docker`, `--download-only`; arguments after `--` go to `llama-server`.
-
-Manual setup:
+Linux x86-64, AVX2, NVIDIA driver 580+, compute capability 8.6, 8.9 or 9.0 and [uv](https://docs.astral.sh/uv/). Allow 36 GB of disk space and 32 GiB of system RAM.
 
 ```bash
-mkdir nari-llama.cpp
-tar -xzf nari-llama.cpp-b12431-nariv0-bin-linux-cuda-12.8-x64.tar.gz --strip-components=1 -C nari-llama.cpp
-tar -xzf cudart-nari-llama.cpp-b12431-nariv0-linux-cuda-12.8-x64.tar.gz --strip-components=1 -C nari-llama.cpp
-hf download nari-labs/Qwen3.8-27B-NariQ-GGUF \
-    Qwen3.8-27B-NariQ-3.0bpw.gguf Qwen3.8-27B-NariQ-mmproj-BF16.gguf --local-dir .
-./nari-llama.cpp/llama-server -m Qwen3.8-27B-NariQ-3.0bpw.gguf --mmproj Qwen3.8-27B-NariQ-mmproj-BF16.gguf \
-    -ngl 99 -c 131072 --jinja --port 8080 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0
+uv run --script "$(uvx --from huggingface-hub hf download nari-labs/Qwen4-35B-A3B-NariQ-GGUF run.py --revision 7461b5c36f218ab1cf2b0af11965185ec50460aa -q)" --start
 ```
 
-Keep `--port 8080` (this version otherwise listens on 9931). `-c 131072` fits 24 GB; use `-c 262144` on 32 GB or more.
-Docker: `bash run.sh 3.0 --docker` runs `ghcr.io/nari-labs/nari-llama.cpp:b12431-nariv0`.
+Connect an OpenAI-compatible client to `http://127.0.0.1:8080/v1` with model `Qwen/Qwen4-35B-A3B`. The launcher downloads the matching CUDA runtime and both GGUF files from Hugging Face. All transformer layers and experts stay on the GPU. The input embeddings and Q8 Engram table use system RAM.
 
-Models, scores and memory use are on the [model card](https://huggingface.co/nari-labs/Qwen3.8-27B-NariQ-GGUF).
+We tested 131,161 input tokens and 384 generated tokens on an H100 with 12,287 MiB available. The 4-bit SealKV cache kept the session within that budget. A physical 12 GB consumer card remains unverified, and desktop applications can use the remaining VRAM.
 
-## What's in it
+## Qwen3.8-27B · 3.0, 2.5 or 2.0 bpw
 
-- NariQ tensor types TRL1-TRL6, the model loader and a converter ([format](https://github.com/nari-labs/nari-llama.cpp/blob/b12431-nariv0/nariq/FORMAT.md)).
-- CUDA kernels (vendored libtrellis) for compute capability 8.0 and newer, tuned for single-token decode, plus a CPU
-  path for every coded operation.
-- Metal, experimental and build-from-source only ([notes](https://github.com/nari-labs/nari-llama.cpp/blob/b12431-nariv0/nariq/README-metal.md)).
+[Model and benchmarks](https://huggingface.co/nari-labs/Qwen3.8-27B-NariQ-GGUF) · [Linux setup](https://github.com/nari-labs/nari-llama.cpp/blob/b12974-nariv1/nariq/README-release.md)
 
-Decode on one RTX PRO 6000, one session, 4K / 64K input tokens: 88.9 / 70.7 (3.0bpw), 99.2 / 77.5 (2.5bpw) and
-111.7 / 85.0 (2.0bpw) tokens/s. Eight sessions: 249-275 tokens/s in total.
+Linux x86-64, NVIDIA driver 570+, compute capability 8.0+ and curl.
 
-## Platforms
+```bash
+curl -fsSLO https://github.com/nari-labs/nari-llama.cpp/releases/download/b12974-nariv1/run.sh
+bash run.sh 3.0
+```
 
-| Platform | Download | Status |
-| --- | --- | --- |
-| Linux x86-64, NVIDIA, CUDA 12.8 | `...-bin-linux-cuda-12.8-x64.tar.gz` + `cudart-...` | Tested on RTX PRO 6000, H100, L4 and A10G |
+Open [localhost:8080](http://127.0.0.1:8080) to chat. Replace `3.0` with `2.5` or `2.0` for a smaller model. The launcher checks existing downloads when upgrading and reuses valid files. Use `--port 8081` to run alongside Qwen4.
+
+## Standard GGUF models
+
+Download both Linux archives below into one directory. They include the server, CLI and CUDA 12.8 libraries for standard GGUFs and NariQ Qwen3.8. Qwen4 uses the separate launcher above.
+
+```bash
+mkdir -p nari-llama.cpp
+tar -xzf nari-llama.cpp-b12974-nariv1-bin-linux-cuda-12.8-x64.tar.gz --strip-components=1 -C nari-llama.cpp
+tar -xzf cudart-nari-llama.cpp-b12974-nariv1-linux-cuda-12.8-x64.tar.gz --strip-components=1 -C nari-llama.cpp
+./nari-llama.cpp/llama-server -m model.gguf --port 8080
+```
+
+Replace `model.gguf` with your file. Verify downloaded assets with `sha256sum -c SHA256SUMS --ignore-missing`.
+
 <!-- windows -->
-| Windows x86-64, NVIDIA, CUDA 12.8 | `...-bin-win-cuda-12.8-x64.zip` + `cudart-...` | **Experimental**: run on one GeForce RTX 5060 Ti, not qualified |
+Windows users can download the experimental `win-cuda-12.8-x64.zip` archives and `run.ps1`.
 <!-- /windows -->
 <!-- linux-only -->
-| Windows x86-64 | none yet | Not part of this release yet |
+For native Windows and Docker, use the [previous Qwen3.8 release](https://github.com/nari-labs/nari-llama.cpp/releases/tag/b12431-nariv0).
 <!-- /linux-only -->
-| macOS, Apple Silicon | build from source | **Experimental** |
+Apple Silicon users can [build the Qwen3.8 Metal backend](https://github.com/nari-labs/nari-llama.cpp/blob/b12974-nariv1/nariq/README-metal.md).
 
-Linux needs an NVIDIA driver of 570 or newer, glibc 2.34 or newer, libstdc++ with `GLIBCXX_3.4.30` and libgomp
-(Ubuntu 22.04, Debian 12); on RHEL 9 or Amazon Linux 2023 use `bash run.sh 3.0 --docker`.
-<!-- windows -->
-Windows needs driver 572 or newer. The Windows binaries are not code-signed, so Smart App Control blocks them when it is
-on; there, `run.ps1 -Wsl` runs the Linux build in WSL2.
-<!-- /windows -->
-One GeForce card has been run so far (RTX 5060 Ti 16 GB, Windows 11, native and WSL2), not qualified. GPUs below compute capability 8.0, and AMD and Intel GPUs, run on the CPU.
-
-## Known limits
-
-- The 2.0bpw file is weaker than the 2.5 and 3.0bpw files, most on math and agent tasks.
-- On Ampere, Ada, Hopper and Apple GPUs, NariQ files decode slower than comparable stock GGUFs for now.
-- TRL1-TRL6 use GGUF type ids 44-49, which upstream has not assigned; NariQ files carry a `trellis.version` key so the
-  fork can remap them if upstream ever takes those ids.
-- The vision tower stays BF16; the MTP module is not included; LoRA on NariQ weights is rejected.
-
-Qualification record (parity, token checks, serving tests):
-[`nariq/cuda-qualification.md`](https://github.com/nari-labs/nari-llama.cpp/blob/b12431-nariv0/nariq/cuda-qualification.md).
-The binaries were built from `9fc1bfa` (`30f794c` in `build-info.json`, the same tree before a commit-message rewording).
-Check downloads with `sha256sum -c SHA256SUMS --ignore-missing`.
-
-## License
-
-llama.cpp and the NariQ additions: MIT. Vendored libtrellis: Apache-2.0. The coded layout follows exllamav3 (MIT);
-credits in `NOTICE-NariQ`. The model files inherit the base model's Apache-2.0 license.
+[Source and licenses](https://github.com/nari-labs/nari-llama.cpp/tree/b12974-nariv1#license)

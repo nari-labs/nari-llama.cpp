@@ -1,7 +1,7 @@
 # NariQ: packaging, conversion and checks
 
-Maintainer notes for this fork. Users start at the [top-level README](../README.md). `TAG` names the release
-(`b12431-nariv0`). Releases, the container image and the model files are published by hand: no workflow creates a
+Maintainer notes for this fork. Users start at the [top-level README](../README.md). `TAG` names the Linux release
+(`b12974-nariv1`). Native Windows and Docker still use `b12431-nariv0`. Releases, the container image and the model files are published by hand: no workflow creates a
 release, and the image workflow pushes only when dispatched with `push=true`.
 
 ## Build and test

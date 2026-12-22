@@ -1,7 +1,8 @@
 # nari-llama.cpp: Linux x86-64, CUDA 12.8
 
-llama.cpp with the NariQ trellis tensor types (TRL1-TRL6) that the Qwen3.8-27B NariQ GGUFs use. Stock llama.cpp,
-Ollama and LM Studio cannot load those files.
+This archive runs standard GGUF models and NariQ Qwen3.8-27B at 3.0, 2.5 and 2.0 bits per weight.
+For NariQ Qwen4-35B-A3B, use the [Qwen4 launcher](https://huggingface.co/nari-labs/Qwen4-35B-A3B-NariQ-GGUF#quickstart).
+It loads the separate Q8 Engram table and 4-bit SealKV cache.
 
 - Create a destination folder, then extract this archive and the matching `cudart-nari-llama.cpp-...` archive with `tar -xzf ARCHIVE --strip-components=1 -C DESTINATION`. This places the programs and runtime libraries together.
 - Needs:
@@ -14,7 +15,7 @@ Ollama and LM Studio cannot load those files.
 - Without a GPU, the CPU backend runs, with the best variant for the processor chosen at start.
 
 ```bash
-./llama-server -m Qwen3.8-27B-NariQ-3.0bpw.gguf --mmproj Qwen3.8-27B-NariQ-mmproj-BF16.gguf --port 8080
+./llama-server -m Qwen3.8-27B-NariQ-3.0bpw.gguf --mmproj Qwen3.8-27B-NariQ-mmproj-BF16.gguf --fit-target 2560 --min-p 0 --port 8080
 ```
 
 This opens a chat page and an OpenAI-compatible API at http://127.0.0.1:8080 (without `--port`, llama-server's
