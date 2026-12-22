@@ -31,10 +31,7 @@ The [128K test](tools/qwen4-p1/README.md#choose-a-profile) peaked at **12,143 Mi
 
 </details>
 
-<picture>
-  <source media="(max-width: 640px)" srcset="media/nariq/qwen4-compact.png">
-  <img width="100%" alt="Qwen4-35B-A3B at 2.51 bits per GPU weight versus BF16 on five benchmarks. DeepSWE 59.29% vs 61.06%. Terminal-Bench 84.26% vs 81.48% with no agent deadline. Full scores below." src="media/nariq/qwen4-scores.png">
-</picture>
+<img width="100%" alt="Qwen4-35B-A3B at 2.51 bits per GPU weight versus BF16 on five benchmarks. DeepSWE 59.29% vs 61.06%. Terminal-Bench 84.26% vs 81.48% with no agent deadline. Full scores below." src="media/nariq/qwen4-scores.png">
 
 <details>
 <summary>Scores and test conditions</summary>
@@ -81,10 +78,7 @@ The launcher caches about 13 GB for the 3.0 bpw model, projector and server in `
 
 </details>
 
-<picture>
-  <source media="(max-width: 640px)" srcset="media/nariq/qwen38-compact.png">
-  <img width="100%" alt="Qwen3.8-27B at 3.0, 2.5 and 2.0 bits per weight versus BF16 on five benchmarks. DeepSWE mean pass rates are 41.0%, 41.9% and 28.6% versus 39.8% for BF16. Full scores below." src="media/nariq/qwen38-scores.png">
-</picture>
+<img width="100%" alt="Qwen3.8-27B at 3.0, 2.5 and 2.0 bits per weight versus BF16 on five benchmarks. DeepSWE mean pass rates are 41.0%, 41.9% and 28.6% versus 39.8% for BF16. Full scores below." src="media/nariq/qwen38-scores.png">
 
 <details>
 <summary>Scores and test conditions</summary>
