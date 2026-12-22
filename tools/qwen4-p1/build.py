@@ -1,18 +1,17 @@
 """Build the NariQ Qwen4 server without changing the default build."""
 
 import argparse
-import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
+from pathlib import Path
 
 from gateway import build as gateway
 from host import build as host
 from runtime import build as runtime
 from seal import build as seal
-from serve import ASSETS, PRELOAD
+from serve import PRELOAD, runtime_hashes
 from trellis import build as trellis
 from vision import build as vision
 
@@ -46,10 +45,6 @@ def snapshot(dest):
     trellis.apply(FORK, dest)
     vision.apply(FORK, dest)
     gateway.apply(dest)
-
-
-def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def build(root, arch, jobs):
@@ -89,11 +84,10 @@ def build(root, arch, jobs):
 
     for module in (trellis, runtime, seal, vision):
         module.build(dest, obj, root, arch)
-    files = [root / name for name in ASSETS] + [obj / "bin/llama-server", *(obj / "bin").glob("*.so*")]
     manifest = {
         "arch": arch,
         "preload": PRELOAD,
-        "sha256": {str(p.relative_to(root)): digest(p) for p in sorted(files) if p.is_file()},
+        "sha256": runtime_hashes(root),
     }
     (root / "p1.json").write_text(json.dumps(manifest, indent=2) + "\n")
 

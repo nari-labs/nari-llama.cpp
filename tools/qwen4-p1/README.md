@@ -54,7 +54,7 @@ Keep the build directory for subsequent launches.
 
 ## Serve
 
-In the same shell, download the two text files with [uv](https://docs.astral.sh/uv/), or set `MODEL` and `ENGRAM` to existing copies.
+In the same shell, download both GGUF files with [uv](https://docs.astral.sh/uv/), or set `MODEL` and `ENGRAM` to existing copies.
 
 ```sh
 WEIGHTS="$HOME/models/nariq-qwen4"
@@ -71,13 +71,13 @@ requests. Use the launcher each time. Calling the underlying server
 directly would omit the packed cache and fusion hooks.
 
 ```sh
-"$PY" -B "$TOOLS/serve.py" "$OUT" --model "$MODEL" --engram "$ENGRAM" --check
-"$PY" -B "$TOOLS/serve.py" "$OUT" --model "$MODEL" --engram "$ENGRAM" --profile 12gb --gpu 0 --port 8080 --start
+"$PY" -B "$TOOLS/serve.py" "$OUT" --model "$MODEL" --engram "$ENGRAM" --profile 12gb --gpu "$GPU" --port 8080 --start
 ```
 
 For eight sessions use `--profile h100`. The GPU index is the local physical
-index from `nvidia-smi`. Omit `--start` for a command preview. To check
-the API from a second shell, run
+index from `nvidia-smi`. Omit `--start` for a command preview or replace it
+with `--check` to verify the files without starting the server. To check the API
+from a second shell, run
 
 ```sh
 curl --fail http://127.0.0.1:8080/health
@@ -104,7 +104,7 @@ with the same two text files and the extra flag.
 uvx --from huggingface-hub hf download nari-labs/Qwen4-35B-A3B-NariQ-GGUF qwen4-f16.gguf --local-dir "$WEIGHTS"
 PROJECTOR="$WEIGHTS/qwen4-f16.gguf"
 "$PY" -B "$TOOLS/serve.py" "$OUT" --model "$MODEL" --engram "$ENGRAM" \
-  --profile h100 --gpu 0 --mmproj "$PROJECTOR" --start
+  --profile h100 --gpu "$GPU" --mmproj "$PROJECTOR" --start
 ```
 
 The [vision worker](vision/README.md) encodes images on a separate GPU stream.

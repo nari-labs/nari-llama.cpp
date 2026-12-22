@@ -4,9 +4,10 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import shlex
+import socket
 import subprocess
+from pathlib import Path
 
 P1 = (11_864_033_280, "1ee9e981da65e9d3ec60acefa090b654e172026acdda5251b339f396a8c38e94")
 ENGRAM = (21_760_490_432, "5897b3df7a52f48b300655f0b2900c5e8e2f6000718ce299bfa8ae995452d860")
@@ -19,14 +20,42 @@ ASSETS = (*VISION_PRELOAD, TEMPLATE)
 PROFILES = {"12gb": (1, 131_584, 128), "h100": (8, 262_144, 1024)}
 
 
-def verify(path, expected):
-    size, sha = expected
-    if size is not None and path.stat().st_size != size:
-        raise ValueError(f"Incorrect file size for {path}")
+def digest(path):
     with path.open("rb") as data:
-        digest = hashlib.file_digest(data, "sha256").hexdigest()
-    if digest != sha:
-        raise ValueError(f"Incorrect SHA-256 for {path}")
+        return hashlib.file_digest(data, "sha256").hexdigest()
+
+
+def verify_weights(files):
+    # Catch a missing or truncated second file before reading gigabytes from the first.
+    files = tuple(files)
+    for path, (size, _) in files:
+        if path.stat().st_size != size:
+            raise ValueError(f"Incorrect file size for {path}")
+    for path, (_, sha) in files:
+        if digest(path) != sha:
+            raise ValueError(f"Incorrect SHA-256 for {path}")
+
+
+def runtime_hashes(root, expected=None):
+    bins = root / "build/bin"
+    paths = [*(root / name for name in ASSETS), bins / "llama-server", *bins.glob("*.so*")]
+    files = {str(p.relative_to(root)): p for p in sorted(paths)}
+    if expected is not None and files.keys() != expected.keys():
+        raise ValueError("Runtime file set differs from the P1 build")
+
+    # Record every library alias in the manifest but read each target only once.
+    checked = {}
+    hashes = {}
+    for name, path in files.items():
+        target = path.resolve(strict=True)
+        if not target.is_relative_to(root) or not target.is_file():
+            raise ValueError(f"Expected a file inside the runtime directory: {path}")
+        if target not in checked:
+            checked[target] = digest(target)
+        hashes[name] = checked[target]
+        if expected is not None and hashes[name] != expected[name]:
+            raise ValueError(f"Incorrect SHA-256 for {path}")
+    return hashes
 
 
 def command(root, profile, model, engram, port, mmproj=None):
@@ -123,28 +152,20 @@ def check_runtime(root, profile, cmd, env):
     if any(c.isspace() or c == ":" for c in str(root)):
         raise ValueError("The preload directory cannot contain whitespace or colons")
     info = json.loads((root / "p1.json").read_bytes())
-    if tuple(info["preload"]) != PRELOAD or info["arch"] not in ("86", "89", "90"):
-        raise ValueError("Unexpected P1 engine or preload order")
+    if (
+        not isinstance(info, dict)
+        or not isinstance(info.get("sha256"), dict)
+        or info.get("preload") != list(PRELOAD)
+        or info.get("arch") not in ("86", "89", "90")
+    ):
+        raise ValueError("Invalid P1 runtime manifest")
     if profile == "h100" and info["arch"] != "90":
         raise ValueError("Build the H100 profile with --arch 90")
     hooks = VISION_PRELOAD if "--mmproj" in cmd else PRELOAD
     if env.get("LD_PRELOAD") != os.pathsep.join(str(root / name) for name in hooks):
         raise ValueError("Inconsistent P1 preload order for selected profile")
-    paths = [root / name for name in ASSETS]
+    runtime_hashes(root, info["sha256"])
     bins = root / "build/bin"
-    paths.extend([bins / "llama-server", *bins.glob("*.so*")])
-    if {str(p.relative_to(root)) for p in paths} != set(info["sha256"]):
-        raise ValueError("Runtime file set differs from the P1 build")
-    checked = {}
-    for path in paths:
-        target = path.resolve(strict=True)
-        if not target.is_relative_to(root):
-            raise ValueError(f"Library outside runtime directory: {path}")
-        if target not in checked:
-            with target.open("rb") as data:
-                checked[target] = hashlib.file_digest(data, "sha256").hexdigest()
-        if checked[target] != info["sha256"][str(path.relative_to(root))]:
-            raise ValueError(f"Incorrect SHA-256 for {path}")
     # The Linux loader can ignore a broken preload and still run the server.
     # A missing cache hook would reinterpret compact data as ordinary Q4.
     trace = subprocess.run(
@@ -159,9 +180,7 @@ def check_runtime(root, profile, cmd, env):
         trace.stderr
         or "not found" in trace.stdout
         or any(str(root / name) not in loaded for name in hooks)
-        or any(
-            Path(p).name.startswith(("libggml", "libllama", "libmtmd")) and Path(p).parent != bins for p in loaded
-        )
+        or any(Path(p).name.startswith(("libggml", "libllama", "libmtmd")) and Path(p).parent != bins for p in loaded)
     ):
         raise RuntimeError(f"Failed to load all native P1 dependencies\n{trace.stdout}{trace.stderr}")
     return info["arch"]
@@ -185,7 +204,16 @@ def select_gpu(index, arch):
     return uuid
 
 
-def main():
+def check_port(port):
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError as exc:
+            raise ValueError(f"Cannot bind 127.0.0.1:{port} ({exc.strerror}). Choose another --port.") from exc
+
+
+def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("directory", type=Path, help="Output directory from build.py")
     cli.add_argument("--model", type=Path, required=True)
@@ -197,28 +225,35 @@ def main():
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="Verify the runtime and files without loading the model")
     mode.add_argument("--start", action="store_true")
-    args = cli.parse_args()
+    args = cli.parse_args(argv)
     if not 0 < args.port < 65536 or args.gpu < 0:
         cli.error("Invalid port or device index")
     root = args.directory.resolve()
     if args.mmproj and args.profile != "h100":
         cli.error("--mmproj requires --profile h100")
     projector = args.mmproj.resolve() if args.mmproj else None
-    cmd = command(root, args.profile, args.model.resolve(), args.engram.resolve(), args.port, projector)
+    model, engram = args.model.resolve(), args.engram.resolve()
+    cmd = command(root, args.profile, model, engram, args.port, projector)
     print(shlex.join(cmd), flush=True)
     if not (args.check or args.start):
         print("Preview only. Use --check for offline verification or --start to run.")
         return
-    env = environment(root, args.profile, str(args.gpu), projector is not None)
-    arch = check_runtime(root, args.profile, cmd, env)
-    verify(args.model, P1)
-    verify(args.engram, ENGRAM)
+    files = [(model, P1), (engram, ENGRAM)]
     if projector is not None:
-        verify(projector, PROJECTOR)
-    print("Verified native libraries and selected GGUF files.", flush=True)
-    if args.start:
-        env["CUDA_VISIBLE_DEVICES"] = select_gpu(args.gpu, arch)
-        os.execve(cmd[0], cmd, env)
+        files.append((projector, PROJECTOR))
+    env = environment(root, args.profile, str(args.gpu), projector is not None)
+    try:
+        if args.start:
+            check_port(args.port)
+        arch = check_runtime(root, args.profile, cmd, env)
+        if args.start:
+            env["CUDA_VISIBLE_DEVICES"] = select_gpu(args.gpu, arch)
+        verify_weights(files)
+        print("Verified native libraries and selected GGUF files.", flush=True)
+        if args.start:
+            os.execve(cmd[0], cmd, env)
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+        cli.error(str(exc))
 
 
 if __name__ == "__main__":

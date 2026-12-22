@@ -1,12 +1,14 @@
 """CPU checks for the NariQ Qwen4 build and launcher."""
 
 import hashlib
+import io
 import json
 import os
+import socket
+import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 
 import build
@@ -91,15 +93,29 @@ class TestP1(unittest.TestCase):
         with self.assertRaises(ValueError):
             build.host.apply(build.FORK, build.FORK)
 
+    def test_patch_clean_source(self):
+        source = self.root / "source"
+        build.snapshot(source)
+        self.assertEqual((self.root / serve.TEMPLATE).read_bytes(), (build.gateway.HERE / "agent.jinja").read_bytes())
+        self.assertFalse((source / "tools/qwen4-p1").exists())
+
     def test_weight_check(self):
         sample = self.root / "gguf"
         sample.write_bytes(b"abc")
         binding = (3, hashlib.sha256(b"abc").hexdigest())
-        serve.verify(sample, binding)
+        serve.verify_weights([(sample, binding)])
         for edited in (b"abcd", b"abb"):
             sample.write_bytes(edited)
             with self.assertRaises(ValueError):
-                serve.verify(sample, binding)
+                serve.verify_weights([(sample, binding)])
+
+    def test_all_sizes_checked_before_hashing(self):
+        model, engram = self.root / "model", self.root / "engram"
+        model.write_bytes(b"abc")
+        engram.touch()
+        with patch("serve.digest") as digest, self.assertRaisesRegex(ValueError, "size.*engram"):
+            serve.verify_weights([(model, (3, "unused")), (engram, (3, "unused"))])
+        digest.assert_not_called()
 
     def fake_runtime(self):
         names = [*serve.ASSETS, "build/bin/llama-server", "build/bin/libllama.so.1"]
@@ -108,9 +124,58 @@ class TestP1(unittest.TestCase):
             path = self.root / name
             path.parent.mkdir(exist_ok=True, parents=True)
             path.write_text(name)
-            payload["sha256"][name] = build.digest(path)
+            payload["sha256"][name] = hashlib.sha256(name.encode()).hexdigest()
         (self.root / "p1.json").write_text(json.dumps(payload))
         return "\n".join(str(self.root / p) + " (0x1234)" for p in serve.PRELOAD)
+
+    def test_runtime_manifest(self):
+        self.fake_runtime()
+        library = self.root / "build/bin/libllama.so.1"
+        alias = library.with_suffix("")
+        alias.symlink_to(library.name)
+        with patch("serve.digest", wraps=serve.digest) as digest:
+            hashes = serve.runtime_hashes(self.root)
+        self.assertEqual(hashes["build/bin/libllama.so"], hashes["build/bin/libllama.so.1"])
+        self.assertEqual(digest.call_count, len(hashes) - 1)
+        alias.unlink()
+        alias.symlink_to(Path(__file__).resolve())
+        with self.assertRaisesRegex(ValueError, "inside the runtime"):
+            serve.runtime_hashes(self.root)
+        alias.unlink()
+        (self.root / "adapt.so").unlink()
+        with self.assertRaises(FileNotFoundError):
+            serve.runtime_hashes(self.root)
+
+    @patch("sys.stdout", new=io.StringIO())
+    @patch("sys.stderr", new_callable=io.StringIO)
+    @patch("serve.os.execve")
+    @patch("serve.select_gpu", side_effect=ValueError("incompatible GPU"))
+    @patch("serve.check_runtime", return_value="90")
+    @patch("serve.verify_weights")
+    def test_launch_preflight(self, verify, runtime, gpu, execute, stderr):
+        args = [str(self.root), "--model", "core", "--engram", "engram", "--gpu", "2"]
+        serve.main(args)
+        runtime.assert_not_called()
+        verify.assert_not_called()
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 0))
+            busy.listen()
+            args += ["--port", str(busy.getsockname()[1])]
+            with self.assertRaises(SystemExit):
+                serve.main([*args, "--start"])
+            self.assertIn("Cannot bind 127.0.0.1", stderr.getvalue())
+            runtime.assert_not_called()
+            gpu.assert_not_called()
+            verify.assert_not_called()
+            serve.main([*args, "--check"])
+            verify.assert_called_once()
+            gpu.assert_not_called()
+        with self.assertRaises(SystemExit):
+            serve.main([*args, "--start"])
+        self.assertIn("incompatible GPU", stderr.getvalue())
+        gpu.assert_called_once_with(2, "90")
+        verify.assert_called_once()
+        execute.assert_not_called()
 
     @patch("serve.subprocess.run")
     def test_loader_rejects_missing_preload_or_fallback(self, run):
@@ -135,6 +200,9 @@ class TestP1(unittest.TestCase):
             serve.check_runtime(self.root, "12gb", self.cmd, self.env)
         (self.root / "build/bin/libllama.so.1").unlink()
         with self.assertRaises(ValueError):
+            serve.check_runtime(self.root, "12gb", self.cmd, self.env)
+        (self.root / "p1.json").write_text('{"sha256": null, "arch": "90"}')
+        with self.assertRaisesRegex(ValueError, "runtime manifest"):
             serve.check_runtime(self.root, "12gb", self.cmd, self.env)
         run.assert_not_called()
 
