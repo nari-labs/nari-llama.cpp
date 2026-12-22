@@ -33,7 +33,9 @@ class ReleaseTests(unittest.TestCase):
         self.tag = (RELEASE / "TAG").read_text().strip()
 
     def test_invalid_arguments_do_not_download(self):
-        for args in [("--bogus",), ("1.5",), ("--port",), ("--host",), ("--port=abc",), ("--port", "80a")]:
+        self.env["TRELLIS_RELEASE_URL"] = self.root.as_uri()
+        for args in [("--bogus",), ("1.5",), ("--port",), ("--host",), ("--port=abc",), ("--port", "80a"),
+                     ("--port", "-1"), ("--port=65536",), ("--port", "18446744073709551616")]:
             result = command("bash", str(RELEASE / "run.sh"), *args, env=self.env)
             self.assertEqual(result.returncode, 2, result.stderr)
         self.assertFalse((self.root / "cache").exists())
@@ -310,6 +312,45 @@ class ReleaseTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server, seen
+
+    def test_launcher_validates_cached_files_and_upgrades_old_markers(self):
+        web = self.root / "web"
+        name = "Qwen3.8-27B-NariQ-3.0bpw.gguf"
+        launcher, model = self.fixture_launcher(web, [name])
+        server, seen = self.serve(web)
+        url = f"http://127.0.0.1:{server.server_port}"
+        self.env.update(TRELLIS_RELEASE_URL=url, TRELLIS_MODEL_URL=url)
+        path = self.root / "cache/models" / name
+        marker = path.with_suffix(".gguf.ok")
+
+        def launch(port="8080"):
+            seen.clear()
+            result = command("bash", str(launcher), "--no-vision", "--port", port, env=self.env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"--port\n{port}\n", result.stdout)
+            self.assertEqual(path.read_bytes(), (web / name).read_bytes())
+            return [p for p, _ in seen]
+
+        launch("0")
+        marker.write_bytes(b"")
+        self.assertEqual(launch("65535"), [])  # recheck a legacy cache locally
+        self.assertIn(hashlib.sha256(model).hexdigest(), marker.read_text())
+        self.assertEqual(launch("08080"), [])
+
+        path.write_bytes(model[:1])
+        self.assertEqual(launch(), ["/" + name])
+        replacement = self.root / "replacement"
+        replacement.write_bytes(b"?" * len(model))
+        shutil.copystat(path, replacement)  # same size and mtime, different file
+        replacement.replace(path)
+        self.assertEqual(launch(), ["/" + name])
+
+        # A new pinned digest invalidates the old marker even if the local file didn't change.
+        updated = model.upper()
+        (web / name).write_bytes(updated)
+        old_sha = hashlib.sha256(model).hexdigest()
+        launcher.write_text(launcher.read_text().replace(old_sha, hashlib.sha256(updated).hexdigest()))
+        self.assertEqual(launch(), ["/" + name])
 
     def test_docker_mode_runs_the_image_with_read_only_models(self):
         web = self.root / "web"

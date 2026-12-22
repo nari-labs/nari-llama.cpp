@@ -64,7 +64,11 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-case "$port" in ''|*[!0-9]*) echo "run.sh: --port needs a number, not '$port'" >&2; exit 2 ;; esac
+# Port 0 lets llama-server choose an available port.
+if [[ ! "$port" =~ ^0*[0-9]{1,5}$ ]] || (( 10#$port > 65535 )); then
+    echo "run.sh: --port must be a number from 0 to 65535" >&2
+    exit 2
+fi
 for tool in curl tar sha256sum; do
     command -v "$tool" > /dev/null || { echo "run.sh: needs $tool" >&2; exit 2; }
 done
@@ -95,9 +99,30 @@ hf_auth() {  # url: the Authorization header for a Hugging Face URL when HF_TOKE
     return 0
 }
 
+cache_stamp() {  # expected digest, file identity, size and high-resolution modification and change times
+    stat -Lc "$2 %d:%i:%s:%y:%z" -- "$1"
+}
+
+cached() {
+    local path="$1" sha="$2" stamp
+    [ -f "$path.ok" ] || return 1
+    if [ -f "$path" ]; then
+        stamp="$(cache_stamp "$path" "$sha")" || return 1
+        [ "$(<"$path.ok")" = "$stamp" ] && return 0
+        # Older launchers left an empty marker. Recheck locally before downloading again.
+        echo "checking cached $(basename "$path")"
+        if [ "$(sha256sum "$path" | cut -d' ' -f1)" = "$sha" ]; then
+            printf '%s\n' "$stamp" > "$path.ok"
+            return
+        fi
+    fi
+    rm -f "$path.ok"
+    return 1
+}
+
 fetch() {  # url, path, sha256[, size]: download once (resuming a partial file), then check
     local url="$1" path="$2" sha="$3" size="${4:-}" have=0
-    if [ -f "$path" ] && [ -f "$path.ok" ]; then return 0; fi
+    cached "$path" "$sha" && return 0
     mkdir -p "$(dirname "$path")"
     [ -f "$path.part" ] && have="$(stat -c %s "$path.part")"
     if [ -n "$size" ] && [ "$have" -gt "$size" ]; then rm -f "$path.part"; have=0; fi
@@ -135,14 +160,16 @@ fetch() {  # url, path, sha256[, size]: download once (resuming a partial file),
 
 verify() {  # path, sha256: when path.part matches, move it to path and mark it checked
     [ "$(sha256sum "$1.part" | cut -d' ' -f1)" = "$2" ] || return 1
-    mv "$1.part" "$1" && touch "$1.ok"
+    mv "$1.part" "$1" && cache_stamp "$1" "$2" > "$1.ok"
 }
 
 # free space for what is still to download (the binaries: about 0.9 GB of archives, kept, and 1.2 GB extracted)
 mkdir -p "$HOME_DIR"
 need=0
-[ -f "$HOME_DIR/models/${FILE[$budget]}.ok" ] || need=$(( need + ${SIZE[$budget]} ))
-[ "$vision" = 1 ] && [ ! -f "$HOME_DIR/models/$MMPROJ.ok" ] && need=$(( need + MMPROJ_SIZE ))
+cached "$HOME_DIR/models/${FILE[$budget]}" "${SHA[$budget]}" || need=$(( need + ${SIZE[$budget]} ))
+if [ "$vision" = 1 ] && ! cached "$HOME_DIR/models/$MMPROJ" "$MMPROJ_SHA"; then
+    need=$(( need + MMPROJ_SIZE ))
+fi
 [ "$docker" = 0 ] && [ ! -x "$HOME_DIR/bin/$TAG/llama-server" ] && need=$(( need + 2200000000 ))
 free="$(df -P -B1 "$HOME_DIR" 2> /dev/null | awk 'NR == 2 { print $4 }')"
 if [ -n "$free" ] && [ "$need" -gt "$free" ]; then
