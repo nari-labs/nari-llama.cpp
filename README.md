@@ -60,7 +60,7 @@ DeepSWE counts fully solved tasks in one attempt. Terminal-Bench covers a 72-tas
 **Linux x86-64** · NVIDIA driver 570+ · Compute capability 8.0+ · curl
 
 ```bash
-curl -fsSLO https://github.com/nari-labs/nari-llama.cpp/releases/download/b12431-nariv0/run.sh
+curl -fsSLO https://raw.githubusercontent.com/nari-labs/nari-llama.cpp/778c62af1be25dffa0365571fe595c33872756b1/nariq/run.sh
 bash run.sh 3.0
 ```
 
@@ -108,11 +108,11 @@ On Apple Silicon, follow the [Metal quickstart](nariq/README-metal.md#mac-quick-
 
 ### Linux requirements and options
 
-The [Linux launcher](https://github.com/nari-labs/nari-llama.cpp/releases/tag/b12431-nariv0) needs glibc 2.34 or newer, libstdc++ with `GLIBCXX_3.4.30` and libgomp. On RHEL 9, Rocky 9 or Amazon Linux 2023, use `bash run.sh 3.0 --docker`.
+The [Linux launcher](nariq/run.sh) downloads the [CUDA 12.8 binaries](https://github.com/nari-labs/nari-llama.cpp/releases/tag/b12431-nariv0). They require glibc 2.34 or newer, libstdc++ with `GLIBCXX_3.4.30` and libgomp. On RHEL 9, Rocky 9 or Amazon Linux 2023, use `bash run.sh 3.0 --docker`.
 
 Use `--port 8081` if another server is using port 8080. Other options include `--no-vision`, `--docker` and `--download-only`. Pass server flags after `--` or run `bash run.sh --help`.
 
-The [checkout launcher](nariq/run.sh) also supports parallel downloads with the `hf` CLI. Set `TRELLIS_NO_HF=1` to use curl instead.
+The launcher uses the `hf` CLI for parallel model downloads when available. Set `TRELLIS_NO_HF=1` to use curl. On the first launch after upgrading, it rechecks existing model files locally.
 
 ### Windows (experimental)
 
